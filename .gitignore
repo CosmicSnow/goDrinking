@@ -36,3 +36,5 @@ goDrinking-*-windows-portable*.exe
 *.sln
 *.sw?
 .slim/deepwork/
+/.openchamber/screenshots/
+/app/core

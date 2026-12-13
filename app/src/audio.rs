@@ -137,10 +137,7 @@ fn start_window_tap(window_id: &str, tx: SyncSender<EncodedAudioPacket>) -> Resu
     start_tap(&[], tx)
 }
 
-fn start_tap(
-    excluded: &[String],
-    tx: SyncSender<EncodedAudioPacket>,
-) -> Result<OsTap, String> {
+fn start_tap(excluded: &[String], tx: SyncSender<EncodedAudioPacket>) -> Result<OsTap, String> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         os_start(excluded, tx)
@@ -178,7 +175,8 @@ pub struct ViewerPlayback {
 
 impl ViewerPlayback {
     pub fn start() -> Option<Self> {
-        let queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(48_000)));
+        let queue: Arc<Mutex<VecDeque<f32>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(48_000)));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let gain = Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
@@ -211,7 +209,10 @@ impl ViewerPlayback {
                             let mut hold = [0.0f32; 2];
                             move |data: &mut [f32], _| {
                                 fill_output(data, channels, step, &mut acc, &mut hold, &q);
-                                apply_gain(data, f32::from_bits(worker_gain.load(Ordering::Relaxed)))
+                                apply_gain(
+                                    data,
+                                    f32::from_bits(worker_gain.load(Ordering::Relaxed)),
+                                )
                             }
                         },
                         err_fn,
@@ -225,7 +226,10 @@ impl ViewerPlayback {
                             move |data: &mut [i16], _| {
                                 let mut tmp = vec![0f32; data.len()];
                                 fill_output(&mut tmp, channels, step, &mut acc, &mut hold, &q);
-                                apply_gain(&mut tmp, f32::from_bits(worker_gain.load(Ordering::Relaxed)));
+                                apply_gain(
+                                    &mut tmp,
+                                    f32::from_bits(worker_gain.load(Ordering::Relaxed)),
+                                );
                                 for (dst, src) in data.iter_mut().zip(tmp.iter()) {
                                     *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                                 }
@@ -254,7 +258,10 @@ impl ViewerPlayback {
                 drop(stream);
             })
             .ok()?;
-        if !ready_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
+        if !ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false)
+        {
             stop.store(true, Ordering::Release);
             let _ = thread.join();
             return None;
@@ -267,7 +274,10 @@ impl ViewerPlayback {
         })
     }
 
-    pub fn set_gain(&self, gain: f32) { self.gain.store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed); }
+    pub fn set_gain(&self, gain: f32) {
+        self.gain
+            .store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    }
 
     pub fn callback(&self) -> Arc<dyn Fn(&[f32]) + Send + Sync> {
         let queue = Arc::clone(&self.queue);
@@ -296,7 +306,9 @@ impl Drop for ViewerPlayback {
 }
 
 fn apply_gain(data: &mut [f32], gain: f32) {
-    for sample in data { *sample *= gain; }
+    for sample in data {
+        *sample *= gain;
+    }
 }
 
 fn fill_output(
@@ -394,10 +406,17 @@ mod tests {
         assert_eq!(second_queue.lock().unwrap().len(), 2);
         drop(second);
         retired_callback(&[0.75, -0.75]);
-        assert_eq!(second_queue.lock().unwrap().len(), 2, "retired audio is ignored");
+        assert_eq!(
+            second_queue.lock().unwrap().len(),
+            2,
+            "retired audio is ignored"
+        );
         first_callback(&[0.5, -0.5]);
-        assert_eq!(first_queue.lock().unwrap().len(), 2,
-            "closing another watch must not disconnect the first audio output");
+        assert_eq!(
+            first_queue.lock().unwrap().len(),
+            2,
+            "closing another watch must not disconnect the first audio output"
+        );
         drop(first);
     }
 

@@ -52,7 +52,11 @@ pub fn capture_config_for(w: u32, h: u32, fps: u32) -> CaptureConfig {
 
 impl Default for CaptureConfig {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, fps: 30 }
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+        }
     }
 }
 
@@ -142,7 +146,13 @@ impl GpuPixelBuffer {
         stride: usize,
         release: unsafe extern "C-unwind" fn(*mut c_void),
     ) -> Self {
-        Self { ptr, release: Some(release), w, h, stride }
+        Self {
+            ptr,
+            release: Some(release),
+            w,
+            h,
+            stride,
+        }
     }
 
     /// Move the +1 out; Drop becomes inert. The caller owns the release.
@@ -190,24 +200,44 @@ mod tests {
         // Profile-sized requests pass through untouched.
         assert_eq!(
             capture_config_for(742, 480, 15),
-            CaptureConfig { width: 742, height: 480, fps: 15 }
+            CaptureConfig {
+                width: 742,
+                height: 480,
+                fps: 15
+            }
         );
         assert_eq!(
             capture_config_for(3456, 2234, 120),
-            CaptureConfig { width: 3456, height: 2234, fps: 60 }
+            CaptureConfig {
+                width: 3456,
+                height: 2234,
+                fps: 60
+            }
         );
         assert_eq!(
             capture_config_for(9000, 9000, 60),
-            CaptureConfig { width: MAX_CAPTURE_DIM, height: MAX_CAPTURE_DIM, fps: 60 }
+            CaptureConfig {
+                width: MAX_CAPTURE_DIM,
+                height: MAX_CAPTURE_DIM,
+                fps: 60
+            }
         );
         // Degenerate/zero floors without the old forced 320x240 upscale.
         assert_eq!(
             capture_config_for(0, 0, 0),
-            CaptureConfig { width: 64, height: 64, fps: 1 }
+            CaptureConfig {
+                width: 64,
+                height: 64,
+                fps: 1
+            }
         );
         assert_eq!(
             capture_config_for(200, 150, 30),
-            CaptureConfig { width: 200, height: 150, fps: 30 }
+            CaptureConfig {
+                width: 200,
+                height: 150,
+                fps: 30
+            }
         );
     }
 
@@ -247,7 +277,11 @@ mod tests {
         let raw = gpu.take();
         assert!(!raw.is_null());
         drop(gpu);
-        assert_eq!(count.load(Ordering::SeqCst), 0, "taken handle must not release");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "taken handle must not release"
+        );
         unsafe { mock_release(raw) };
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }

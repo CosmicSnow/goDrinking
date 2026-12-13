@@ -92,34 +92,55 @@ impl Surface {
     fn ack(&mut self, label: &str, token: &str, seq: u32, drawn: bool) -> Option<Packet> {
         self.ack_timed(label, token, seq, drawn, None, false)
     }
-    fn ack_timed(&mut self, label: &str, token: &str, seq: u32, drawn: bool, draw_us: Option<u64>, gpu: bool) -> Option<Packet> {
+    fn ack_timed(
+        &mut self,
+        label: &str,
+        token: &str,
+        seq: u32,
+        drawn: bool,
+        draw_us: Option<u64>,
+        gpu: bool,
+    ) -> Option<Packet> {
         let sink = self.sinks.get_mut(label)?;
         if sink.token != token || !sink.flight.is_some_and(|f| f.0 == seq) {
             return None;
         }
         let (_, bytes, sent) = sink.flight.take()?;
         if let Some(draw_us) = draw_us {
-            self.draw_trace.record_cost(TraceSample {
-                frames: drawn as u64, errors: (!drawn) as u64, gpu_frames: (drawn && gpu) as u64,
-                ..Default::default()
-            }, draw_us.min(60_000_000));
+            self.draw_trace.record_cost(
+                TraceSample {
+                    frames: drawn as u64,
+                    errors: (!drawn) as u64,
+                    gpu_frames: (drawn && gpu) as u64,
+                    ..Default::default()
+                },
+                draw_us.min(60_000_000),
+            );
         }
         let now = Instant::now();
         let gap = if drawn {
-            self.last_present.replace(now).map(|last| now.duration_since(last).as_micros() as u64).unwrap_or(0)
-        } else { 0 };
+            self.last_present
+                .replace(now)
+                .map(|last| now.duration_since(last).as_micros() as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let bands = gap_bands(gap);
-        self.trace.record(TraceSample {
-            frames: drawn as u64,
-            bytes: if drawn { bytes } else { 0 },
-            dropped: std::mem::take(&mut self.replaced) + (!drawn) as u64,
-            max_gap_us: gap,
-            gap_gt_20ms: bands[0],
-            gap_gt_25ms: bands[1],
-            gap_gt_34ms: bands[2],
-            gap_gt_50ms: bands[3],
-            ..Default::default()
-        }, Some(sent));
+        self.trace.record(
+            TraceSample {
+                frames: drawn as u64,
+                bytes: if drawn { bytes } else { 0 },
+                dropped: std::mem::take(&mut self.replaced) + (!drawn) as u64,
+                max_gap_us: gap,
+                gap_gt_20ms: bands[0],
+                gap_gt_25ms: bands[1],
+                gap_gt_34ms: bands[2],
+                gap_gt_50ms: bands[3],
+                ..Default::default()
+            },
+            Some(sent),
+        );
         if drawn {
             self.presented += 1;
             if let Ok(mut stats) = self.stats.lock() {
@@ -178,7 +199,9 @@ fn send_packet(state: &AppState, member: &str, packet: Option<Packet>) {
                 .get_mut(member)
                 .and_then(|p| p.sinks.get_mut(&packet.label))
             {
-                if sink.token == packet.token && sink.flight.is_some_and(|(seq, _, _)| seq == packet.seq) {
+                if sink.token == packet.token
+                    && sink.flight.is_some_and(|(seq, _, _)| seq == packet.seq)
+                {
                     sink.flight = None;
                 }
             }
@@ -315,10 +338,14 @@ pub fn player_ack(
     gpu: Option<bool>,
 ) {
     let packet = state.inner.lock().ok().and_then(|mut inner| {
-        inner
-            .players
-            .get_mut(&member)?
-            .ack_timed(window.label(), &token, seq, drawn, draw_us, gpu.unwrap_or(false))
+        inner.players.get_mut(&member)?.ack_timed(
+            window.label(),
+            &token,
+            seq,
+            drawn,
+            draw_us,
+            gpu.unwrap_or(false),
+        )
     });
     send_packet(&state, &member, packet);
 }
@@ -470,7 +497,11 @@ pub async fn player_popup(
     };
     let built =
         WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html?player=1".into()))
-            .title(if title.is_empty() { "goDrinking" } else { &title })
+            .title(if title.is_empty() {
+                "goDrinking"
+            } else {
+                &title
+            })
             .inner_size(960.0, 600.0)
             .min_inner_size(400.0, 280.0)
             .build();
@@ -519,7 +550,8 @@ mod tests {
         PresentedFrame {
             w,
             h: 1,
-            format: golive_core::media::PixelFormat::Rgba, data: vec![value; w * 4],
+            format: golive_core::media::PixelFormat::Rgba,
+            data: vec![value; w * 4],
         }
     }
     #[test]
@@ -610,8 +642,16 @@ mod tests {
         for volume in [0.0, 1.0, MAX_PLAYER_VOLUME] {
             assert!(valid_player_volume(volume), "expected {volume} to be valid");
         }
-        for volume in [-f32::EPSILON, MAX_PLAYER_VOLUME + 0.01, f32::NAN, f32::INFINITY] {
-            assert!(!valid_player_volume(volume), "expected {volume:?} to be invalid");
+        for volume in [
+            -f32::EPSILON,
+            MAX_PLAYER_VOLUME + 0.01,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            assert!(
+                !valid_player_volume(volume),
+                "expected {volume:?} to be invalid"
+            );
         }
     }
 }

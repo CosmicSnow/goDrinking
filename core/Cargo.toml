@@ -34,6 +34,18 @@ opus = "0.3"
 # Sync signaling transport over std threads (no tokio in the signal path).
 tungstenite = { version = "0.27", features = ["rustls-tls-native-roots"] }
 ureq = { version = "3", features = ["json"] }
+# Phase 1B disjoint VPN invites: ephemeral per-room CA + leaf (rcgen/ring),
+# typed WSS invite envelope (base64 URL_SAFE_NO_PAD), rustls client/server
+# configs. Ring-only provider (no aws-lc); versions already in the transitive
+# tree (rustls 0.23.44, rcgen 0.13.2, base64 0.22.1, time 0.3.55).
+rustls = { version = "0.23.44", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+base64 = "0.22"
+time = { version = "0.3", default-features = false, features = ["std"] }
+sha2 = "0.10"
+subtle = "2"
+# Separate ICE lane (private socket Conn impl); not used by room_invite.
+async-trait = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "net"] }

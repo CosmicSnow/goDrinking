@@ -24,6 +24,11 @@ import {
   onMediaEvent,
   onSignalEvent,
   previewSource,
+  p2pJoinGuest,
+  p2pJoinGuestIp,
+  p2pIpJoinAvailable,
+  p2pListAddresses,
+  p2pStartHost,
   setQuality as setQualityCommand,
   setServer,
   startShare,
@@ -34,19 +39,32 @@ import {
   listSources,
   setAudioExclusions,
   sourceCapabilities,
+  videoCodecCapabilities,
+  gamepadCapability,
+  gamepadSnapshot,
+  gamepadProvision,
+  gamepadGrantAll,
+  gamepadRevokePlayer,
+  type GamepadCapability,
+  type GamepadWatcherSnapshot,
   type AudioApp,
   type CapabilitySet,
+  type ConnMode,
   type E2ePlan,
   type EffectiveQuality,
   type LinkStats,
   type MediaEvent,
   type OwnerSnapshot,
+  type P2pHostInfo,
+  type P2pAddress,
   type RoomMember,
   type SignalEvent,
   type SourceInfo,
   type ViewerStats,
+  type VideoCodecCapabilities,
 } from "./api";
 import { runE2ePlan, type E2eReport } from "./e2e";
+import { canManagePlayTogetherAccess } from "./gamepadEligibility";
 import {
   MOCK_SELF_ID,
   isTauriMissing,
@@ -66,15 +84,19 @@ import {
   SERVER_STORAGE_KEY,
   defaultExcludedAppIds,
   frameRefreshDue,
+  readConnMode,
   readStoredSetting,
   resolveDesired,
   shareIntentFromResolved,
   watchingStillLive,
+  writeConnMode,
   writeStoredSetting,
   validateCode,
   validateNickname,
   validatePassword,
+  validateRoomName,
   validateSource,
+  isPyrowaveSource,
   type QualitySel,
   type ResolutionSel,
 } from "./views";
@@ -119,6 +141,19 @@ export default function App() {
   const [nickname, setNickname] = useState(() => readStoredSetting(NICKNAME_STORAGE_KEY) ?? "Convidado");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
+  // Forma de conexão (central = servidor, como hoje; default central).
+  const [connMode, setConnMode] = useState<ConnMode>(() => readConnMode());
+  // Campos P2P (só vivem na aba P2P; o caminho central não os toca).
+  const [p2pRoomName, setP2pRoomName] = useState("");
+  const [p2pInvite, setP2pInvite] = useState("");
+  const [p2pIpAvailable, setP2pIpAvailable] = useState(false);
+  const [p2pEndpoint, setP2pEndpoint] = useState("");
+  const [p2pShortCode, setP2pShortCode] = useState("");
+  const [p2pRole, setP2pRole] = useState<"host" | "guest" | null>(null);
+  const [p2pInfo, setP2pInfo] = useState<P2pHostInfo | null>(null);
+  const [p2pAddresses, setP2pAddresses] = useState<P2pAddress[]>([]);
+  const [p2pBindIp, setP2pBindIp] = useState("");
+  const [p2pAddressError, setP2pAddressError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -149,6 +184,40 @@ export default function App() {
   const previewQueue = useRef<SourceInfo[]>([]);
   const previewInFlight = useRef(0);
   const [caps, setCaps] = useState<CapabilitySet | null>(null);
+  const [videoCaps, setVideoCaps] = useState<VideoCodecCapabilities | null>(null);
+  const [gamepadCaps, setGamepadCaps] = useState<GamepadCapability>({ supported: false, reason: "Recurso não disponível nesta versão." });
+  const [gamepadRows, setGamepadRows] = useState<GamepadWatcherSnapshot[]>([]);
+  const gamepadEpoch = useRef(0);
+  const [lastShareCodec, setLastShareCodec] = useState<"h264" | "pyrowave">("h264");
+  const refreshGamepadSnapshot = async (): Promise<void> => {
+    const epoch = gamepadEpoch.current;
+    if (!playTogetherEligible || !gamepadCaps.supported) return;
+    try {
+      const rows = await gamepadSnapshot();
+      if (gamepadEpoch.current === epoch) setGamepadRows(rows);
+    } catch {
+      if (gamepadEpoch.current === epoch) setGamepadRows([]);
+    }
+  };
+  const openGamepad = async (): Promise<void> => {
+    if (!playTogetherEligible || !gamepadCaps.supported) return;
+    await gamepadProvision();
+    await refreshGamepadSnapshot();
+  };
+  const grantGamepad = async (snapshotId: string): Promise<void> => {
+    if (!playTogetherEligible || !gamepadCaps.supported) return;
+    const results = await gamepadGrantAll([snapshotId]);
+    const failed = results.find((row) => row.snapshot_id === snapshotId && row.error);
+    if (failed) throw new Error("grant failed");
+  };
+  const revokeGamepad = async (snapshotId: string): Promise<void> => {
+    if (!playTogetherEligible || !gamepadCaps.supported) return;
+    await gamepadRevokePlayer(snapshotId);
+  };
+  const grantGamepadAll = async (snapshotIds: string[]) => {
+    if (!playTogetherEligible || !gamepadCaps.supported || snapshotIds.length > 8) throw new Error("unsupported");
+    return gamepadGrantAll(snapshotIds);
+  };
   const [audioApps, setAudioApps] = useState<AudioApp[]>([]);
   const [audioExcluded, setAudioExcluded] = useState<string[]>([]);
   // Ids que o host destildou à mão: os defaults (Discord/próprio app) nunca
@@ -189,6 +258,31 @@ export default function App() {
   // `window.__TAURI_INTERNALS__`). Quando true, nenhum `invoke`/`listen` é
   // chamado — tudo é estado local via `mock.ts`.
   const [isMock] = useState(() => isTauriMissing());
+  useEffect(() => {
+    if (isMock) { setP2pIpAvailable(false); return; }
+    void p2pIpJoinAvailable().then(setP2pIpAvailable, () => setP2pIpAvailable(false));
+  }, [isMock]);
+  const playTogetherEligible = canManagePlayTogetherAccess({
+    mock: isMock,
+    direct: p2pRole !== null,
+    sharing: snapshot?.share.state === "live" || snapshot?.share.state === "starting",
+    codec: lastShareCodec,
+  });
+  useEffect(() => {
+    const epoch = ++gamepadEpoch.current;
+    setGamepadRows([]);
+    setGamepadCaps({ supported: false, reason: "Carregando disponibilidade." });
+    if (!playTogetherEligible || screen !== "room") {
+      setGamepadCaps({ supported: false, reason: isMock ? "Disponível apenas no app desktop." : "Inicie um compartilhamento H.264 em sala direta." });
+      return;
+    }
+    gamepadCapability().then((cap) => {
+      if (gamepadEpoch.current === epoch) setGamepadCaps(cap);
+    }).catch(() => {
+      if (gamepadEpoch.current === epoch) setGamepadCaps({ supported: false, reason: "Recurso indisponível nesta versão do app." });
+    });
+    return () => { gamepadEpoch.current += 1; };
+  }, [playTogetherEligible, isMock, screen, roomCode, p2pRole, snapshot?.share.state, snapshot?.share.id]);
   // Share mock (fonte de verdade do snapshot mock; o backend real usa o
   // snapshot para isso, aqui o toggle local alimenta `mockSnapshot`).
   const [mockSharing, setMockSharing] = useState(true);
@@ -244,6 +338,9 @@ export default function App() {
   useEffect(() => {
     writeStoredSetting(NICKNAME_STORAGE_KEY, nickname);
   }, [nickname]);
+  useEffect(() => {
+    writeConnMode(connMode);
+  }, [connMode]);
 
   /**
    * Mescla os defaults (Discord + próprio app/helper) no `audioExcluded` ao
@@ -567,6 +664,91 @@ export default function App() {
     });
   };
 
+  /**
+   * P2P direto (fase 1): stubs do frontend chamando os comandos que a lane
+   * Rust vai implementar. Validações iguais às do caminho central (nick +
+   * senha) + nome da sala / IP:porta. O caminho central acima não muda.
+   */
+  const enterP2pRoom = (room: string, memberId: string | null, role: "host" | "guest", info: P2pHostInfo | null): void => {
+    setRoomCode(room);
+    setP2pRole(role);
+    setP2pInfo(info);
+    if (memberId) setSelfId(memberId);
+    setScreen("room");
+    sourceCapabilities().then(setCaps, () => undefined);
+    videoCodecCapabilities().then(setVideoCaps, () => setVideoCaps(null));
+  };
+
+  const handleP2pCreate = (): void => {
+    const effectiveNickname = nickname.trim() || "Convidado";
+    const nameError = validateNickname(effectiveNickname);
+    if (nameError) {
+      setError(nameError);
+      return;
+    }
+    const passError = validatePassword(password);
+    if (passError) {
+      setError(passError);
+      return;
+    }
+    const roomError = validateRoomName(p2pRoomName);
+    if (roomError) {
+      setError(roomError);
+      return;
+    }
+    if (isMock) { setError("P2P manual só está disponível no app desktop."); return; }
+    void runIntent(async () => {
+      const info = await p2pStartHost(effectiveNickname, p2pAddresses.find(a => a.ip === p2pBindIp)?.ip ?? "", p2pRoomName.trim() || undefined, password);
+      if (!info.invite) throw new Error("Convite seguro indisponível nesta versão do app. Atualize o app antes de criar a sala P2P.");
+      setNickname(effectiveNickname);
+      enterP2pRoom(info.room, null, "host", info);
+    });
+  };
+
+  const handleP2pJoinAddr = (): void => {
+    const invite = p2pInvite.trim();
+    const effectiveNickname = nickname.trim() || "Convidado";
+    const nameError = validateNickname(effectiveNickname);
+    if (nameError) {
+      setError(nameError);
+      return;
+    }
+    const passError = validatePassword(password);
+    if (passError) {
+      setError(passError);
+      return;
+    }
+    if (!invite) {
+      setError("Cole o convite seguro enviado pelo host.");
+      return;
+    }
+    if (isMock) { setError("P2P manual só está disponível no app desktop."); return; }
+    void runIntent(async () => {
+      const memberId = await p2pJoinGuest(invite, effectiveNickname, password);
+      setNickname(effectiveNickname);
+      enterP2pRoom("Sala P2P", memberId, "guest", null);
+    });
+  };
+
+  const handleP2pJoinIp = (): void => {
+    if (p2pIpAvailable !== true || isMock) return;
+    const effectiveNickname = nickname.trim() || "Convidado";
+    const nameError = validateNickname(effectiveNickname);
+    if (nameError) { setError(nameError); return; }
+    const passError = validatePassword(password);
+    if (passError) { setError(passError); return; }
+    const shortCode = p2pShortCode.replace(/[-\s]/g, "").toUpperCase();
+    if (!p2pEndpoint.trim() || shortCode.length !== 12) {
+      setError("Informe o IPv4 e o código de verificação de 12 caracteres recebido do criador.");
+      return;
+    }
+    void runIntent(async () => {
+      const memberId = await p2pJoinGuestIp(p2pEndpoint.trim(), effectiveNickname, password, shortCode);
+      setNickname(effectiveNickname);
+      enterP2pRoom("Sala P2P", memberId, "guest", null);
+    });
+  };
+
   const handleLeave = (): void => {
     if (isMock) {
       // mock: só limpa o estado local.
@@ -587,6 +769,8 @@ export default function App() {
       setRoomCode(null);
       setSelfId(null);
       setPassword("");
+      setP2pRole(null);
+      setP2pInfo(null);
       setMockSharing(true);
       setPreviews({});
       previewsSeen.current.clear();
@@ -612,6 +796,8 @@ export default function App() {
       setRoomCode(null);
       setSelfId(null);
       setPassword("");
+      setP2pRole(null);
+      setP2pInfo(null);
       setPreviews({});
       previewsSeen.current.clear();
       setSourcesDenied(false);
@@ -687,10 +873,18 @@ export default function App() {
     pump();
   };
 
-  const runShare = (descriptor: string): void => {
+  const runShare = (descriptor: string, pyrowave = false, codecProfile?: { width: number; height: number; fps: number }): void => {
+    if (pyrowave && !isPyrowaveSource(descriptor)) {
+      setError("PyroWave aceita apenas uma tela, janela ou padrão de teste.");
+      return;
+    }
     const sourceError = validateSource(descriptor);
     if (sourceError) {
       setError(sourceError);
+      return;
+    }
+    if (pyrowave && (connMode !== "p2p-direct" || videoCaps?.pyrowave !== true)) {
+      setError("PyroWave não está disponível nesta sala/build. Nenhum compartilhamento foi iniciado.");
       return;
     }
     if (isMock) {
@@ -705,6 +899,11 @@ export default function App() {
       return;
     }
     void runIntent(async () => {
+      if (pyrowave) {
+        await startShare(descriptor.trim(), undefined, "pyrowave", codecProfile);
+        setLastShareCodec("pyrowave");
+        return;
+      }
       const resolved = resolveDesired({
         resolution,
         customW,
@@ -719,12 +918,13 @@ export default function App() {
         throw new Error(intent.error);
       }
       await startShare(descriptor.trim(), intent.profile);
+      setLastShareCodec("h264");
       setEffective({ profile: intent.profile, generation: 0 });
     });
   };
 
-  const handleShare = (): void => {
-    runShare(source);
+  const handleShare = (codec?: "pyrowave", codecProfile?: { width: number; height: number; fps: number }): void => {
+    runShare(source, codec === "pyrowave", codecProfile);
   };
 
   /**
@@ -953,6 +1153,32 @@ export default function App() {
           mock={isMock}
           onCheckUpdate={handleCheckUpdate}
           checkingUpdate={checkingUpdate}
+          connMode={connMode}
+          onConnMode={(mode) => {
+            setConnMode(mode);
+            if (mode === "p2p-direct" && !p2pAddresses.length) {
+              void p2pListAddresses().then((items) => {
+                setP2pAddresses(items.filter((item) => !item.loopback));
+                setP2pAddressError(items.length ? null : "Nenhum adaptador IPv4 utilizável foi encontrado.");
+              }, () => setP2pAddressError("Não foi possível listar os adaptadores de rede."));
+            }
+          }}
+          p2pRoomName={p2pRoomName}
+          p2pAddresses={p2pAddresses}
+          p2pBindIp={p2pBindIp}
+          onP2pBindIp={setP2pBindIp}
+          onP2pRoomName={setP2pRoomName}
+          p2pInvite={p2pInvite}
+          onP2pInvite={setP2pInvite}
+          p2pIpAvailable={p2pIpAvailable}
+          p2pEndpoint={p2pEndpoint}
+          onP2pEndpoint={setP2pEndpoint}
+          p2pShortCode={p2pShortCode}
+          onP2pShortCode={setP2pShortCode}
+          p2pAddressError={p2pAddressError}
+          onP2pCreate={handleP2pCreate}
+          onP2pJoinAddr={() => handleP2pJoinAddr()}
+          onP2pJoinIp={handleP2pJoinIp}
         />
         {updateModal}
       </>
@@ -1002,6 +1228,23 @@ export default function App() {
       sourcesError={sourcesError}
       sourcesDenied={sourcesDenied}
       caps={caps}
+      videoCaps={videoCaps}
+      directRoom={p2pRole !== null}
+      gamepad={playTogetherEligible ? {
+        capability: gamepadCaps,
+        pending: false,
+        watchers: gamepadRows.map((row) => ({
+          snapshotId: row.snapshot_id,
+          nickname: row.nickname,
+          granted: row.granted,
+          availability: row.live ? "available" as const : "pending" as const,
+        })),
+        onOpen: openGamepad,
+        onGrant: grantGamepad,
+        onRevoke: revokeGamepad,
+        onGrantAll: grantGamepadAll,
+        onRefresh: refreshGamepadSnapshot,
+      } : undefined}
       onListSources={handleListSources}
       previews={previews}
       onPreviewsVisible={handlePreviewsVisible}
@@ -1021,6 +1264,7 @@ export default function App() {
       audioExcluded={audioExcluded}
       onToggleAudioExclude={handleToggleAudioExclude}
       mock={isMock}
+      p2p={p2pRole ? { role: p2pRole, addrs: p2pInfo?.addrs, port: p2pInfo?.port, wsUrls: p2pInfo?.wsUrls, bindIp: p2pInfo?.bindIp, invite: p2pInfo?.invite, shortCode: p2pInfo?.shortCode } : null}
       />
       {updateModal}
     </>

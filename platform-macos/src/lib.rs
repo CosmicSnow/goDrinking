@@ -41,6 +41,10 @@
 
 mod audio;
 mod camera;
+#[cfg(target_os = "macos")]
+pub mod network;
+#[cfg(all(feature = "pyrowave-experimental", target_os = "macos"))]
+pub mod pyrowave;
 
 pub use audio::{list_audio_apps, start_audio_tap, AudioTap};
 

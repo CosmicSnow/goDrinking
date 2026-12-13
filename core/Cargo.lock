@@ -810,6 +810,8 @@ dependencies = [
 name = "golive-core"
 version = "0.7.5"
 dependencies = [
+ "async-trait",
+ "base64 0.22.1",
  "bytes",
  "golive-platform",
  "interceptor",
@@ -822,9 +824,14 @@ dependencies = [
  "openh264",
  "opus",
  "rand 0.8.8",
+ "rcgen",
  "rtcp",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
+ "time",
  "tokio",
  "tungstenite",
  "ureq",

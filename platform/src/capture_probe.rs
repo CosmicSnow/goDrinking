@@ -28,7 +28,10 @@ impl CaptureProbe {
     pub fn arrival(&self, now_ns: u64) {
         self.received.fetch_add(1, Relaxed);
         let previous = self.last_ns.swap(now_ns, Relaxed);
-        if previous != 0 { self.max_gap_ns.fetch_max(now_ns.saturating_sub(previous), Relaxed); }
+        if previous != 0 {
+            self.max_gap_ns
+                .fetch_max(now_ns.saturating_sub(previous), Relaxed);
+        }
     }
 
     // Single observer. Counts may straddle one observation at the callback
@@ -58,13 +61,24 @@ mod tests {
         probe.idle.fetch_add(3, Relaxed);
         probe.blank.fetch_add(1, Relaxed);
         let first = probe.take();
-        assert_eq!((first.received, first.gate_dropped, first.max_gap_us), (2, 1, 20_000));
+        assert_eq!(
+            (first.received, first.gate_dropped, first.max_gap_us),
+            (2, 1, 20_000)
+        );
         assert_eq!((first.idle, first.blank), (3, 1));
         let empty = probe.take();
         assert_eq!((empty.received, empty.idle, empty.blank), (0, 0, 0));
         probe.arrival(61_000_000);
         probe.queue_dropped.fetch_add(1, Relaxed);
         let next = probe.take();
-        assert_eq!((next.received, next.gate_dropped, next.queue_dropped, next.max_gap_us), (1, 0, 1, 40_000));
+        assert_eq!(
+            (
+                next.received,
+                next.gate_dropped,
+                next.queue_dropped,
+                next.max_gap_us
+            ),
+            (1, 0, 1, 40_000)
+        );
     }
 }

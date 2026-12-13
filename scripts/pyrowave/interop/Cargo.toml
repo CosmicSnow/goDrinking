@@ -1,0 +1,19 @@
+[package]
+name = "pyrowave-i420-fixtures"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[features]
+default = ["macos-backend"]
+macos-backend = ["dep:golive-platform-macos"]
+windows-backend = ["pyrowave-experimental"]
+pyrowave-experimental = []
+
+[dependencies]
+golive-platform = { path = "../../../platform" }
+golive-platform-macos = { path = "../../../platform-macos", features = ["pyrowave-experimental"], optional = true }
+
+[build-dependencies]
+cc = "1"

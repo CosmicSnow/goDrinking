@@ -9,6 +9,15 @@ description = "goDrinking Windows capture backend (DXGI displays + WGC windows +
 name = "golive_platform_windows"
 crate-type = ["rlib"]
 
+[features]
+default = []
+# Experimental wrapper only; native artifacts remain caller-provided.
+gamepad-lvh-experimental = []
+pyrowave-experimental = []
+
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 golive-platform = { path = "../platform" }
 windows = { version = "0.62", features = [
@@ -22,7 +31,11 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",

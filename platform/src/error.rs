@@ -27,11 +27,15 @@ pub enum PlatformError {
 
 impl PlatformError {
     pub fn permission_denied() -> Self {
-        Self::PermissionDenied { hint: PERMISSION_HINT }
+        Self::PermissionDenied {
+            hint: PERMISSION_HINT,
+        }
     }
 
     pub fn camera_permission_denied() -> Self {
-        Self::PermissionDenied { hint: CAMERA_PERMISSION_HINT }
+        Self::PermissionDenied {
+            hint: CAMERA_PERMISSION_HINT,
+        }
     }
 }
 

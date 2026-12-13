@@ -4,10 +4,15 @@ version = "0.7.5"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 description = "goDrinking macOS capture backend (ScreenCaptureKit + webcam). macOS only; the pure contract lives in golive-platform."
+build = "build.rs"
 
 [lib]
 name = "golive_platform_macos"
 crate-type = ["rlib"]
+
+[features]
+default = []
+pyrowave-experimental = []
 
 [dependencies]
 golive-platform = { path = "../platform" }

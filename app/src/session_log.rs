@@ -63,7 +63,9 @@ impl SessionLog {
             Ok(file) => {
                 eprintln!("golive: session log {}", path.display());
                 rotate(dir);
-                Self::Live { file: Mutex::new(file) }
+                Self::Live {
+                    file: Mutex::new(file),
+                }
             }
             Err(e) => {
                 eprintln!("golive: session log open failed ({path:?}): {e}");
@@ -156,7 +158,9 @@ mod tests {
         let files = run_files(&dir);
         // 7 planted + 1 new run = 8 → oldest 3 deleted, 5 kept.
         assert_eq!(files.len(), 5);
-        assert!(!files.iter().any(|n| n.contains("1000") || n.contains("1001") || n.contains("1002")));
+        assert!(!files
+            .iter()
+            .any(|n| n.contains("1000") || n.contains("1001") || n.contains("1002")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -175,7 +179,10 @@ mod tests {
         assert!(!text.contains("hunter2"), "secret value leaked");
         assert!(!text.contains("s3cret"), "secret value leaked");
         assert!(!text.contains("password"), "secret key leaked");
-        assert!(text.contains("watch member=ab token"), "truncated id present");
+        assert!(
+            text.contains("watch member=ab token"),
+            "truncated id present"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -9,10 +9,11 @@
 //! One lightweight publisher/PC per watcher shares a single capture and
 //! encoder. The shared track fans out packets; ICE and audio stay per link.
 
-use super::{AppState, WireIds};
+use super::{AppState, PendingCandidate, WireIds};
 use golive_core::media::{MediaEvent, NativeViewer};
 use golive_core::owner::Fence;
 use golive_core::signal::{check_envelope, envelope_is_current, Envelope, EnvelopeKind, Incoming};
+use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 
 use std::time::Duration;
@@ -20,6 +21,12 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 type PublisherOrigin = Weak<tokio::sync::Mutex<super::Publisher>>;
+/// Exact origin of a PyroWave share-forward task: the publisher object it
+/// was spawned for. Compared with the live map entry (same object, same
+/// owner fence, same wire attempt) so a queued event from a replaced link
+/// can never tear down its replacement.
+#[cfg(feature = "pyrowave-experimental")]
+type PyroPublisherOrigin = Weak<tokio::sync::Mutex<crate::pyrowave::bridge::Publisher>>;
 
 const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -418,6 +425,7 @@ fn reset_media_counters(state: &Arc<AppState>) {
         inner.media_counters.frames = 0;
         inner.media_counters.keyframes = 0;
         inner.media_counters.keyframes_seen = false;
+        inner.media_counters.ice_complete = 0;
     }
 }
 
@@ -815,13 +823,71 @@ async fn handle_signal(state: &Arc<AppState>, app: &Option<AppHandle>, message: 
                 }),
             );
         }
+        Incoming::DirectWatch { from, to, from_ip } => {
+            // Directed watch: the host attested `from_ip`; recipient and
+            // current room generation are validated live (never a cache).
+            // Emission shape matches central (no UI change).
+            emit(
+                app,
+                "signal-event",
+                &serde_json::json!({"kind": "watch", "from": from}),
+            );
+            on_direct_watch(state, app, &from, &to, from_ip).await;
+        }
+        Incoming::DirectUnwatch { from, to, from_ip } => {
+            emit(
+                app,
+                "signal-event",
+                &serde_json::json!({"kind": "unwatch", "from": from}),
+            );
+            on_direct_unwatch(state, &from, &to, from_ip).await;
+        }
+        Incoming::DirectSignal {
+            from,
+            to,
+            from_ip,
+            payload,
+        } => {
+            if check_envelope(&payload).is_err() {
+                return;
+            }
+            emit(
+                app,
+                "signal-event",
+                &serde_json::json!({"kind": "signal", "from": from, "type": format!("{:?}", payload.kind)}),
+            );
+            on_direct_envelope(state, app, &from, &to, from_ip, &payload).await;
+        }
+        Incoming::DirectTerminated => {
+            // The direct room is gone (host EOF/write-close/kick, or
+            // liveness timeout). Schedule teardown independently of this
+            // pump task — but verify-then-teardown atomically inside
+            // `leave_if_direct_session`, so a stale termination racing a
+            // fresh join can never kill the new room. No UI.
+            let guard = state.inner.lock().ok().and_then(|inner| {
+                inner
+                    .signal
+                    .as_ref()
+                    .map(|signal| (signal.code().to_owned(), signal.member_id().to_owned()))
+            });
+            if let Some((code, member)) = guard {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let state = Arc::clone(state);
+                    tokio::spawn(async move {
+                        let _ = state.leave_if_direct_session(code, member).await;
+                    });
+                }
+            }
+        }
         Incoming::Watch { from } => {
             emit(
                 app,
                 "signal-event",
                 &serde_json::json!({"kind": "watch", "from": from}),
             );
-            on_watch(state, app, &from).await;
+            // Central path: no attribution exists (direct rooms arrive as
+            // DirectWatch with per-event from_ip instead).
+            on_watch(state, app, &from, None).await;
         }
         Incoming::Unwatch { from } => {
             emit(
@@ -840,7 +906,8 @@ async fn handle_signal(state: &Arc<AppState>, app: &Option<AppHandle>, message: 
                 "signal-event",
                 &serde_json::json!({"kind": "signal", "from": from, "type": format!("{:?}", payload.kind)}),
             );
-            on_envelope(state, app, &from, &payload).await;
+            // Central path: unattributed by construction.
+            on_envelope(state, app, &from, &payload, None).await;
         }
         Incoming::Kicked => {
             emit(app, "signal-event", &serde_json::json!({"kind": "kicked"}));
@@ -851,8 +918,73 @@ async fn handle_signal(state: &Arc<AppState>, app: &Option<AppHandle>, message: 
     }
 }
 
+/// Own member id from the live session (never a cache): direct frames are
+/// checked against this recipient. Central frames carry no `to`.
+fn own_member_id(state: &Arc<AppState>) -> Option<String> {
+    state.inner.lock().ok().and_then(|inner| {
+        inner
+            .signal
+            .as_ref()
+            .map(|signal| signal.member_id().to_owned())
+    })
+}
+
+/// Directed watch: recipient must be us (live session state), peer must be
+/// on-link for our route; then the attributed host path runs (guard bound
+/// to `from_ip`, never a client declaration).
+async fn on_direct_watch(
+    state: &Arc<AppState>,
+    app: &Option<AppHandle>,
+    watcher: &str,
+    to: &str,
+    peer_ip: std::net::Ipv4Addr,
+) {
+    if own_member_id(state).as_deref() != Some(to) {
+        return;
+    }
+    on_watch(state, app, watcher, Some(IpAddr::V4(peer_ip))).await;
+}
+
+/// Directed unwatch: recipient must be us; teardown is fail-safe either way.
+async fn on_direct_unwatch(
+    state: &Arc<AppState>,
+    watcher: &str,
+    to: &str,
+    _peer_ip: std::net::Ipv4Addr,
+) {
+    if own_member_id(state).as_deref() != Some(to) {
+        return;
+    }
+    on_unwatch(state, watcher).await;
+}
+
+/// Directed envelope: recipient must be us; the per-event from/from_ip
+/// flows into the host/viewer paths (validated against live link state,
+/// never a cached map).
+async fn on_direct_envelope(
+    state: &Arc<AppState>,
+    app: &Option<AppHandle>,
+    from: &str,
+    to: &str,
+    peer_ip: std::net::Ipv4Addr,
+    payload: &Envelope,
+) {
+    if own_member_id(state).as_deref() != Some(to) {
+        return;
+    }
+    on_envelope(state, app, from, payload, Some(IpAddr::V4(peer_ip))).await;
+}
+
 /// Host path: register the watcher, ensure its publisher, offer.
-async fn on_watch(state: &Arc<AppState>, app: &Option<AppHandle>, watcher: &str) {
+/// `peer_ip` is the host-observed TCP source of the watcher (direct P2P
+/// rooms only; central frames never carry it). Direct rooms refuse
+/// unattributed watches fail-closed: no guard can be bound, so no offer.
+async fn on_watch(
+    state: &Arc<AppState>,
+    app: &Option<AppHandle>,
+    watcher: &str,
+    peer_ip: Option<std::net::IpAddr>,
+) {
     let _operation = state.operations.lock().await;
     let fence = {
         let inner = match state.inner.lock() {
@@ -865,14 +997,66 @@ async fn on_watch(state: &Arc<AppState>, app: &Option<AppHandle>, watcher: &str)
         }
     };
     let Some(ids) = wire_ids(&fence) else { return };
+    // Direct rooms pin every link to the host-observed source: no
+    // attribution, no transport (fail closed before any build). A changed
+    // IP on re-watch also fails closed — the stale guard is never reused.
+    let direct = state.in_direct_room();
+    if direct {
+        match peer_ip {
+            Some(std::net::IpAddr::V4(_)) => {}
+            _ => return,
+        }
+        if let Ok(inner) = state.inner.lock() {
+            if let Some(session) = inner.publishers.get(watcher) {
+                if session
+                    .direct_peer
+                    .is_some_and(|bound| Some(bound) != peer_ip)
+                {
+                    return;
+                }
+            }
+        }
+    }
+    // Experimental PyroWave share: explicit source on a direct room. The
+    // fence above is the same attested ownership; the guarded bridge is
+    // built here instead of any H264 session (never both).
+    #[cfg(feature = "pyrowave-experimental")]
+    if direct
+        && state
+            .inner
+            .lock()
+            .is_ok_and(|inner| inner.pyrowave_share.is_some())
+    {
+        on_watch_pyrowave(state, app, watcher, peer_ip, fence, ids).await;
+        return;
+    }
     // Ensure an independent transport for this watcher, sharing the encoder.
-    let has_publisher = {
+    let mut has_publisher = {
         let inner = match state.inner.lock() {
             Ok(inner) => inner,
             Err(_) => return,
         };
         inner.publishers.contains_key(watcher)
     };
+    // Direct re-watch always carries a new wire attempt (the owner advances
+    // it on every watch): stop the old guard and rebuild fresh below —
+    // never attach the old guard to a new attempt. The capture bridge (if
+    // any) transfers to a surviving publisher first, exactly like
+    // `on_unwatch` — never stop shared capture with survivors. Central
+    // keeps the compatible reuse path (unchanged).
+    if direct && has_publisher {
+        let old = match state.inner.lock() {
+            Ok(mut inner) => inner.publishers.remove(watcher),
+            Err(_) => return,
+        };
+        if let Some(mut session) = old {
+            if let Ok(mut inner) = state.inner.lock() {
+                retire_bridge(&mut inner, session.bridge.take());
+            }
+            session.publisher.lock().await.stop().await;
+        }
+        has_publisher = false;
+    }
     if !has_publisher {
         // Single-shot template: the first watch adopts it. Later watches
         // (re-watch after unwatch, a second concurrent peer) build a FRESH
@@ -895,7 +1079,7 @@ async fn on_watch(state: &Arc<AppState>, app: &Option<AppHandle>, watcher: &str)
         };
         if !adopted_template
             && !state
-                .adopt_fresh_session(app.clone(), watcher, fence, ids.clone())
+                .adopt_fresh_session(app.clone(), watcher, fence, ids.clone(), peer_ip)
                 .await
         {
             // Share not live (or the rebuild failed): refuse quietly, as
@@ -925,6 +1109,32 @@ async fn on_watch(state: &Arc<AppState>, app: &Option<AppHandle>, watcher: &str)
         };
         Arc::clone(&session.publisher)
     };
+    // Gamepad attach (headless integration + provisioned native): same
+    // guarded PC, exact current fence, before the offer. The provisioned
+    // owner wins when armed; otherwise the diagnostic owner when armed.
+    // Any failure (central room, unarmed, already attached, owner full) is
+    // logged and the watch proceeds video-only — a fifth watcher's media
+    // is never dropped for input.
+    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    if direct {
+        if let Some(owner) = crate::gamepad_control::gamepad_host_owner(&state) {
+            let attached = publisher.lock().await.attach_gamepad_channels(fence).await;
+            match attached {
+                Ok(()) => {
+                    if let Some(channels) = publisher.lock().await.take_gamepad_channels() {
+                        if let Err(e) = owner.register(channels).await {
+                            state.session_log(format!(
+                                "gamepad register refused; media-only link: {e:?}"
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    state.session_log(format!("gamepad attach refused; media-only link: {e:?}"));
+                }
+            }
+        }
+    }
     let sdp = {
         match publisher.lock().await.create_offer().await {
             Ok(sdp) => sdp,
@@ -943,7 +1153,444 @@ async fn on_watch(state: &Arc<AppState>, app: &Option<AppHandle>, watcher: &str)
     }
 }
 
+/// Host path: build the single guarded bridge publisher for the first
+/// attributed watch, then offer. Synthetic shares need nothing staged;
+/// actual sources consume the one gesture-time staging (a remote path never
+/// opens or reopens OS capture — rewatch without staged capture fails
+/// closed and ends the share so the local user can restart explicitly);
+/// the private fixture rebuilds in-process. The answer starts the feed
+/// (synthetic generator or the staged capture). A second concurrent watcher
+/// is refused with a typed log — no offer, no second guard, no protocol
+/// fallback.
+#[cfg(feature = "pyrowave-experimental")]
+#[allow(clippy::too_many_arguments)]
+async fn on_watch_pyrowave(
+    state: &Arc<AppState>,
+    app: &Option<AppHandle>,
+    watcher: &str,
+    peer_ip: Option<std::net::IpAddr>,
+    fence: Fence,
+    wire: WireIds,
+) {
+    // First version holds one watcher: a second attributed watch is refused
+    // with a typed log line — no offer, no second guard, no protocol
+    // fallback. (Quiet like the H264 refuse path, but surfaced in the
+    // session log instead of silent.)
+    if state
+        .inner
+        .lock()
+        .is_ok_and(|inner| !inner.pyrowave_publishers.is_empty())
+    {
+        state.session_log("pyrowave: second watcher refused (one-watcher v1)".to_string());
+        return;
+    }
+    // Same private route derivation as the H264 direct path: retained room
+    // route, on-link check, fresh guard bound to the attributed watcher IP.
+    // No central ICE, no unattributed transport, no second route.
+    let room_route = match state
+        .inner
+        .lock()
+        .ok()
+        .and_then(|inner| match &inner.room_mode {
+            crate::RoomMode::Direct { route } => Some(route.clone()),
+            _ => None,
+        }) {
+        Some(route) => route,
+        None => return,
+    };
+    let watcher_ip = match peer_ip {
+        Some(std::net::IpAddr::V4(ip)) => ip,
+        _ => return,
+    };
+    if crate::private_net::check_peer_on_link(room_route.local_ip(), watcher_ip).is_err() {
+        return;
+    }
+    let guard = match crate::AppState::direct_media_guard(&room_route).and_then(|guard| {
+        guard
+            .bind_peer_ip(watcher_ip)
+            .map(|_| guard)
+            .map_err(|_| "mídia P2P: par inválido".to_string())
+    }) {
+        Ok(guard) => std::sync::Arc::new(guard),
+        Err(_) => return,
+    };
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    // Native backend only exists on macOS; the share gate already refused
+    // everywhere else, so this is unreachable off-macOS by construction.
+    #[cfg(target_os = "macos")]
+    let backend = Some(crate::pyrowave::bridge::native_backend());
+    #[cfg(not(target_os = "macos"))]
+    let backend: Option<crate::pyrowave::bridge::Backend> = None;
+    let Some(backend) = backend else {
+        return;
+    };
+    // Gesture staging is consumed once; a remote path never opens or
+    // reopens OS capture. Display/window rewatch without staged capture
+    // fails closed AND ends the share (announced) so the local user can
+    // restart explicitly with a fresh gesture. Synthetic needs nothing;
+    // the private fixture rebuilds in-process (no native contact).
+    let (capture_rx, staged_bridge, profile, profiled) = {
+        let (source, profile, profiled, staged) = {
+            let mut inner = match state.inner.lock() {
+                Ok(inner) => inner,
+                Err(_) => return,
+            };
+            let source = match inner
+                .pyrowave_share
+                .as_ref()
+                .map(|share| share.source.clone())
+            {
+                Some(source) => source,
+                None => return,
+            };
+            let (profile, profiled) = match inner
+                .pyrowave_share
+                .as_ref()
+                .map(|share| (share.profile, share.profiled))
+            {
+                Some(profile) => profile,
+                None => return,
+            };
+            (source, profile, profiled, inner.staged_pyrowave.take())
+        };
+        match crate::plan_pyrowave_watch(&source, staged.is_some()) {
+            crate::PyroWatchPlan::Synthetic => (None, None, profile, profiled),
+            crate::PyroWatchPlan::ConsumeStaged => match staged {
+                Some(staged) => (Some(staged.rx), staged.bridge, profile, profiled),
+                None => {
+                    // Raced away after planning: same closed end as Refuse.
+                    state.session_log("pyrowave capture exhausted; ending share".to_string());
+                    state.end_pyrowave_share_exhausted();
+                    return;
+                }
+            },
+            crate::PyroWatchPlan::RebuildFixture => {
+                match crate::AppState::build_pyrowave_capture(&source, profile).await {
+                    Some(staged) => (Some(staged.rx), staged.bridge, profile, profiled),
+                    None => return,
+                }
+            }
+            crate::PyroWatchPlan::RefuseNoStage => {
+                state.session_log("pyrowave capture exhausted; ending share".to_string());
+                state.end_pyrowave_share_exhausted();
+                return;
+            }
+        }
+    };
+    let publisher = if profiled {
+        crate::pyrowave::bridge::Publisher::start_profiled(guard, backend, profile, event_tx).await
+    } else {
+        crate::pyrowave::bridge::Publisher::start(guard, backend, event_tx).await
+    };
+    let mut publisher = match publisher {
+        Ok(publisher) => publisher,
+        Err(_) => {
+            drop(capture_rx);
+            if let Some(mut bridge) = staged_bridge {
+                bridge.stop();
+            }
+            return;
+        }
+    };
+    let offer = match publisher.offer().await {
+        Ok(offer) => offer,
+        Err(_) => {
+            publisher.stop().await;
+            drop(capture_rx);
+            if let Some(mut bridge) = staged_bridge {
+                bridge.stop();
+            }
+            return;
+        }
+    };
+    {
+        let mut inner = match state.inner.lock() {
+            // Lock poisoned: refuse without touching the runtime. Dropping
+            // the unpublished bridge publisher revokes its guard and detaches
+            // its teardown (no Stats event, no session) — fail closed. The
+            // staged capture is stopped here so no OS stream is stranded.
+            Ok(inner) => inner,
+            Err(_) => {
+                drop(capture_rx);
+                if let Some(mut bridge) = staged_bridge {
+                    bridge.stop();
+                }
+                return;
+            }
+        };
+        let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+        let origin: PyroPublisherOrigin = Arc::downgrade(&publisher);
+        inner.pyrowave_publishers.insert(
+            watcher.to_owned(),
+            crate::PyroPublishSession {
+                publisher: Arc::clone(&publisher),
+                owner_fence: fence,
+                wire: wire.clone(),
+                remote_ready: false,
+                pending_remote: Vec::new(),
+                direct_peer: Some(std::net::IpAddr::V4(watcher_ip)),
+                feed_started: false,
+                capture_rx,
+                bridge: staged_bridge,
+            },
+        );
+        inner.tasks.push(spawn_pyro_share_forward(
+            Arc::clone(state),
+            app.clone(),
+            event_rx,
+            watcher.to_owned(),
+            origin,
+            fence,
+            wire.clone(),
+        ));
+    }
+    let envelope = envelope(&wire, EnvelopeKind::Offer, Some(offer), None);
+    if check_envelope(&envelope).is_ok() {
+        let inner = match state.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return,
+        };
+        if let Some(signal) = inner.signal.as_ref() {
+            let _ = signal.send_signal(watcher, &envelope);
+        }
+    }
+}
+
+/// Share-side PyroWave forward: trickle-out to the adopted watcher with its
+/// wire ids, gathering-complete, connection (owner fence), errors. Every arm
+/// is bound to the exact origin this task was spawned for (publisher object
+/// identity + owner fence + wire attempt): events queued by a replaced link
+/// are dropped instead of acting on the replacement. The Error arm
+/// re-validates under the operations mutex together with its mutation, so a
+/// rewatch landing in between can neither be killed by a stale terminal
+/// event nor miss the teardown it needs.
+#[cfg(feature = "pyrowave-experimental")]
+fn spawn_pyro_share_forward(
+    state: Arc<AppState>,
+    app: Option<AppHandle>,
+    mut events: mpsc::UnboundedReceiver<crate::pyrowave::bridge::StreamEvent>,
+    watcher: String,
+    origin: PyroPublisherOrigin,
+    fence: Fence,
+    wire: WireIds,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            let Some(media) = crate::pyrowave::bridge::to_media_event(&event) else {
+                continue;
+            };
+            // Exact-origin gate: a replaced link's publisher was stopped and
+            // its map entry is gone or belongs to the replacement. Drop the
+            // stale event (and end this task) instead of touching the live
+            // session. Current sessions always match (identity is fixed at
+            // insert and never mutated), so default behavior is unchanged.
+            if !pyro_share_origin_current(&state, &watcher, &origin, fence, &wire) {
+                return;
+            }
+            match media {
+                MediaEvent::IceCandidate { candidate } => {
+                    let ids = {
+                        let inner = match state.inner.lock() {
+                            Ok(inner) => inner,
+                            Err(_) => return,
+                        };
+                        match inner.pyrowave_publishers.get(&watcher) {
+                            Some(session) => session.wire.clone(),
+                            None => return,
+                        }
+                    };
+                    let envelope = envelope(&ids, EnvelopeKind::Candidate, None, Some(candidate));
+                    if check_envelope(&envelope).is_ok() {
+                        let inner = match state.inner.lock() {
+                            Ok(inner) => inner,
+                            Err(_) => return,
+                        };
+                        if let Some(signal) = inner.signal.as_ref() {
+                            let _ = signal.send_signal(&watcher, &envelope);
+                        }
+                    }
+                }
+                MediaEvent::IceGatheringComplete => {
+                    let ids = {
+                        let inner = match state.inner.lock() {
+                            Ok(inner) => inner,
+                            Err(_) => return,
+                        };
+                        match inner.pyrowave_publishers.get(&watcher) {
+                            Some(session) => session.wire.clone(),
+                            None => return,
+                        }
+                    };
+                    let envelope = envelope(&ids, EnvelopeKind::IceComplete, None, None);
+                    if check_envelope(&envelope).is_ok() {
+                        let inner = match state.inner.lock() {
+                            Ok(inner) => inner,
+                            Err(_) => return,
+                        };
+                        if let Some(signal) = inner.signal.as_ref() {
+                            let _ = signal.send_signal(&watcher, &envelope);
+                        }
+                    }
+                }
+                MediaEvent::IceConnected => {
+                    let fence = {
+                        let inner = match state.inner.lock() {
+                            Ok(inner) => inner,
+                            Err(_) => return,
+                        };
+                        inner
+                            .pyrowave_publishers
+                            .get(&watcher)
+                            .map(|session| session.owner_fence)
+                    };
+                    let Some(fence) = fence else { return };
+                    if state
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|inner| inner.owner.link_connected(&fence).ok())
+                        .is_some()
+                    {
+                        bump_connected(&state);
+                        state.session_log("ice connected".to_string());
+                        emit(
+                            &app,
+                            "media-event",
+                            &serde_json::json!({"kind": "ice-connected"}),
+                        );
+                    }
+                }
+                MediaEvent::Error(detail) => {
+                    emit(&app, "media-event", &serde_json::json!({"kind": "error"}));
+                    on_pyro_share_error(&state, &watcher, &origin, fence, &wire, &detail).await;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Exact-origin check for one PyroWave share-forward event: the live map
+/// entry for `watcher` must still be the publisher this task was spawned
+/// for, with the same owner fence and wire attempt. Anything else is a
+/// stale event from a replaced (or removed) link and must be ignored.
+#[cfg(feature = "pyrowave-experimental")]
+fn pyro_share_origin_current(
+    state: &Arc<AppState>,
+    watcher: &str,
+    origin: &PyroPublisherOrigin,
+    fence: Fence,
+    wire: &WireIds,
+) -> bool {
+    state.inner.lock().is_ok_and(|inner| {
+        inner
+            .pyrowave_publishers
+            .get(watcher)
+            .is_some_and(|session| {
+                session.owner_fence == fence
+                    && session.wire == *wire
+                    && origin.ptr_eq(&Arc::downgrade(&session.publisher))
+            })
+    })
+}
+
+/// Handles one PyroWave share-forward error with validation and mutation
+/// serialized once under the operations mutex: the live entry must still be
+/// the exact origin (object identity + fence + wire attempt) or the event
+/// is stale and dropped. A terminal capture exit (ended/unsupported device)
+/// ends the whole announced share via the locked stop_share body; any other
+/// fatal stream error tears down only the detached link. Holding operations
+/// across the whole handling means a rewatch can land neither between the
+/// check and the teardown nor inside it — and no recursive operations lock
+/// is taken (the locked stop_share body is reused by proof of guard).
+#[cfg(feature = "pyrowave-experimental")]
+async fn on_pyro_share_error(
+    state: &Arc<AppState>,
+    watcher: &str,
+    origin: &PyroPublisherOrigin,
+    fence: Fence,
+    wire: &WireIds,
+    detail: &str,
+) {
+    let operation = state.operations.lock().await;
+    // Validate + detach atomically: same operations hold, same inner
+    // critical section family, no await between check and removal, so a
+    // rewatch cannot slip a replacement under the detached key.
+    enum Action {
+        Stale,
+        CloseLink(crate::PyroPublishSession),
+        StopShare,
+    }
+    let action = match state.inner.lock() {
+        Ok(mut inner) => match inner.pyrowave_publishers.get(watcher) {
+            Some(session)
+                if session.owner_fence == fence
+                    && session.wire == *wire
+                    && origin.ptr_eq(&Arc::downgrade(&session.publisher)) =>
+            {
+                if detail == crate::pyrowave::bridge::CAPTURE_ENDED
+                    || detail == crate::pyrowave::bridge::CAPTURE_UNSUPPORTED
+                {
+                    Action::StopShare
+                } else {
+                    match inner.pyrowave_publishers.remove(watcher) {
+                        Some(session) => {
+                            if inner.pyrowave_publishers.is_empty() {
+                                inner.media_counters.ice_complete = 0;
+                            }
+                            Action::CloseLink(session)
+                        }
+                        None => Action::Stale,
+                    }
+                }
+            }
+            _ => Action::Stale,
+        },
+        Err(_) => return,
+    };
+    match action {
+        Action::Stale => {}
+        Action::StopShare => {
+            state.session_log("pyrowave capture ended; stopping share".to_string());
+            let _ = state.stop_share_locked(operation).await;
+        }
+        Action::CloseLink(mut session) => {
+            state.session_log("pyrowave link error; closing link".to_string());
+            // The session was detached above while operations was held, so
+            // these owned handles cannot belong to a replacement: no rewatch
+            // could have landed between validation and removal. The owner
+            // link removal below is safe for the same reason (mirrors the
+            // H264 fail-path fence handling without re-locking operations).
+            session.publisher.lock().await.stop().await;
+            if let Some(bridge) = session.bridge.as_mut() {
+                bridge.stop();
+            }
+            if let Ok(inner) = state.inner.lock() {
+                if let Ok(link) = inner.owner.unwatch(watcher) {
+                    let _ = inner.owner.complete_link_removed(&link);
+                }
+            }
+        }
+    }
+}
+
 /// Host path: drop the watcher's publisher and link.
+/// Retires one capture bridge: hands it to another surviving publisher
+/// when one exists (the single OS capture must never die while survivors
+/// still stream it), stops it otherwise. Shared by unwatch and rewatch
+/// teardown — never stop a shared capture with survivors.
+fn retire_bridge(inner: &mut crate::Inner, mut bridge: Option<crate::screen::BridgeHandle>) {
+    if bridge.is_some() {
+        if let Some(next) = inner.publishers.values_mut().next() {
+            next.bridge = bridge.take();
+        }
+    }
+    if let Some(mut bridge) = bridge {
+        bridge.stop();
+    }
+}
+
 async fn on_unwatch(state: &Arc<AppState>, watcher: &str) {
     let _operation = state.operations.lock().await;
     let session = {
@@ -953,15 +1600,66 @@ async fn on_unwatch(state: &Arc<AppState>, watcher: &str) {
         };
         let mut removed = inner.publishers.remove(watcher);
         if let Some(session) = removed.as_mut() {
-            if session.bridge.is_some() {
-                if let Some(next) = inner.publishers.values_mut().next() {
-                    next.bridge = session.bridge.take();
-                }
-            }
+            retire_bridge(&mut inner, session.bridge.take());
         }
         removed
     };
+    #[cfg(feature = "pyrowave-experimental")]
+    let pyro_session = {
+        match state.inner.lock() {
+            Ok(mut inner) => {
+                let removed = inner.pyrowave_publishers.remove(watcher);
+                // Link-lifetime counter: with no pyro links left the next
+                // watch starts a fresh gathering round from zero (mirrors
+                // the viewer reset when its last session goes).
+                if removed.is_some() && inner.pyrowave_publishers.is_empty() {
+                    inner.media_counters.ice_complete = 0;
+                }
+                removed
+            }
+            Err(_) => None,
+        }
+    };
+    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    let mut gamepad_fence: Option<Fence> = None;
     if let Some(mut session) = session {
+        #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+        {
+            gamepad_fence = Some(session.owner_fence);
+        }
+        session.publisher.lock().await.stop().await;
+        if let Some(bridge) = session.bridge.as_mut() {
+            bridge.stop();
+        }
+    }
+    // Diagnostic gamepad teardown: remove the exact watcher fence so its
+    // lease can never outlive the link. Media teardown above is unaffected.
+    #[cfg(feature = "gamepad-diagnostics")]
+    if let Some(fence) = gamepad_fence {
+        if let Some(owner) = state
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.gamepad_owner.clone())
+        {
+            let _ = owner.remove(fence).await;
+        }
+    }
+    // Production gamepad teardown: same exact-fence removal from the
+    // provisioned owner. Unknown fences are refused, never cross-wired.
+    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    if let Some(fence) = gamepad_fence {
+        if let Some(owner) = state
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.provisioned_gamepad.clone())
+        {
+            let _ = owner.remove(fence).await;
+        }
+    }
+    #[cfg(feature = "pyrowave-experimental")]
+    if let Some(mut session) = pyro_session {
         session.publisher.lock().await.stop().await;
         if let Some(bridge) = session.bridge.as_mut() {
             bridge.stop();
@@ -1154,6 +1852,7 @@ async fn on_envelope(
     app: &Option<AppHandle>,
     from: &str,
     payload: &Envelope,
+    peer_ip: Option<std::net::IpAddr>,
 ) {
     let _operation = state.operations.lock().await;
     // The same member can publish to us and watch us simultaneously.
@@ -1171,16 +1870,93 @@ async fn on_envelope(
                 .publishers
                 .get(from)
                 .is_some_and(|session| current(&session.wire, payload))
+                || {
+                    // Experimental PyroWave host links live in their own
+                    // map; without this their trickle would fall through to
+                    // the viewer path and be dropped.
+                    #[cfg(feature = "pyrowave-experimental")]
+                    {
+                        inner
+                            .pyrowave_publishers
+                            .get(from)
+                            .is_some_and(|session| current(&session.wire, payload))
+                    }
+                    #[cfg(not(feature = "pyrowave-experimental"))]
+                    {
+                        false
+                    }
+                }
         }
     };
     if to_publisher {
-        on_host_envelope(state, from, payload).await;
+        on_host_envelope(state, from, payload, peer_ip).await;
     } else {
-        on_viewer_envelope(state, app, from, payload).await;
+        on_viewer_envelope(state, app, from, payload, peer_ip).await;
     }
 }
 
-async fn on_host_envelope(state: &Arc<AppState>, watcher: &str, payload: &Envelope) {
+/// Exact-attempt drain: keep only queued entries bound to the CURRENT wire
+/// attempt (after offer/answer), addressed to us, and — on direct links —
+/// to the session's attributed peer. Everything else (stale attempts,
+/// unattributed or mismatched IPs, wrong recipients) is dropped, never
+/// attached to any guard. Central rooms are exempt (legacy drain-all):
+/// their path never builds guards and must not change behavior.
+fn drain_ready(
+    pending: Vec<PendingCandidate>,
+    wire: &crate::WireIds,
+    peer: Option<IpAddr>,
+    me: &str,
+    direct: bool,
+) -> Vec<String> {
+    if !direct {
+        return pending.into_iter().map(|entry| entry.candidate).collect();
+    }
+    pending
+        .into_iter()
+        .filter(|entry| {
+            entry.wire == *wire
+                && (entry.to.is_empty() || entry.to == me)
+                && entry.ip.is_some()
+                && entry.ip == peer
+        })
+        .map(|entry| entry.candidate)
+        .collect()
+}
+
+/// Queue one early candidate with its full wire identity. Exact duplicates
+/// are ignored (compatible idempotency); the queue is bounded per link
+/// ([`crate::MAX_PENDING_CANDIDATES`], oldest evicted first) so a trickle
+/// flood cannot grow it without bound. Queueing opens nothing — no socket,
+/// no PC, no guard; attachment happens only in `drain_ready`.
+fn queue_pending(queue: &mut Vec<PendingCandidate>, entry: PendingCandidate) {
+    if queue.iter().any(|queued| queued == &entry) {
+        return;
+    }
+    if queue.len() >= crate::MAX_PENDING_CANDIDATES {
+        queue.remove(0);
+    }
+    queue.push(entry);
+}
+
+async fn on_host_envelope(
+    state: &Arc<AppState>,
+    watcher: &str,
+    payload: &Envelope,
+    peer_ip: Option<std::net::IpAddr>,
+) {
+    // Read outside the session lock below (`in_direct_room` locks too).
+    let direct = state.in_direct_room();
+    // Experimental PyroWave link: same fence + peer pinning as H264, core
+    // bridge peer. Never shares the H264 session types.
+    #[cfg(feature = "pyrowave-experimental")]
+    if state
+        .inner
+        .lock()
+        .is_ok_and(|inner| inner.pyrowave_publishers.contains_key(watcher))
+    {
+        on_host_pyrowave_envelope(state, watcher, payload, peer_ip, direct).await;
+        return;
+    }
     let ready = {
         let inner = match state.inner.lock() {
             Ok(inner) => inner,
@@ -1190,6 +1966,12 @@ async fn on_host_envelope(state: &Arc<AppState>, watcher: &str, payload: &Envelo
             return;
         };
         if !current(&session.wire, payload) {
+            return;
+        }
+        // Direct links stay pinned to the attributed watcher IP: drop
+        // unattributed frames and anything bound to a different IP, so a
+        // stale or spoofed candidate queue can never be reused.
+        if direct && (session.direct_peer.is_none() || session.direct_peer != peer_ip) {
             return;
         }
         session.remote_ready
@@ -1212,7 +1994,10 @@ async fn on_host_envelope(state: &Arc<AppState>, watcher: &str, payload: &Envelo
                     publisher.lock().await.request_keyframe();
                     // Narrow scope: take the queue, drop the guard, then
                     // await. std guards never cross an await (also keeps the
-                    // pump future Send).
+                    // pump future Send). Only the exact current attempt (and,
+                    // on direct links, the attributed peer) drains.
+                    let direct = state.in_direct_room();
+                    let me = own_member_id(state).unwrap_or_default();
                     let pending = {
                         let mut inner = match state.inner.lock() {
                             Ok(inner) => inner,
@@ -1221,7 +2006,10 @@ async fn on_host_envelope(state: &Arc<AppState>, watcher: &str, payload: &Envelo
                         match inner.publishers.get_mut(watcher) {
                             Some(session) => {
                                 session.remote_ready = true;
-                                std::mem::take(&mut session.pending_remote)
+                                let wire = session.wire.clone();
+                                let peer = session.direct_peer;
+                                let queue = std::mem::take(&mut session.pending_remote);
+                                drain_ready(queue, &wire, peer, &me, direct)
                             }
                             None => return,
                         }
@@ -1256,10 +2044,21 @@ async fn on_host_envelope(state: &Arc<AppState>, watcher: &str, payload: &Envelo
                         .add_remote_candidate(&candidate)
                         .await;
                 } else {
-                    // Queue until the answer lands (ufrag needs it).
+                    // Queue until the answer lands (ufrag needs it), tagged
+                    // with the full wire identity; exact duplicates ignored.
+                    let me = own_member_id(state).unwrap_or_default();
                     if let Ok(mut inner) = state.inner.lock() {
                         if let Some(session) = inner.publishers.get_mut(watcher) {
-                            session.pending_remote.push(candidate);
+                            queue_pending(
+                                &mut session.pending_remote,
+                                PendingCandidate {
+                                    candidate,
+                                    wire: session.wire.clone(),
+                                    ip: peer_ip,
+                                    from: watcher.to_owned(),
+                                    to: me,
+                                },
+                            );
                         }
                     }
                 }
@@ -1268,6 +2067,493 @@ async fn on_host_envelope(state: &Arc<AppState>, watcher: &str, payload: &Envelo
         EnvelopeKind::IceComplete => {}
         EnvelopeKind::Offer => {}
     }
+}
+
+/// Experimental host-side PyroWave envelope path (direct rooms only).
+/// Mirrors `on_host_envelope`: exact current fence, attributed peer pin,
+/// answer applies remote + starts the single feed + drains the queued
+/// trickle through the core validated gate; early candidates queue bounded.
+#[cfg(feature = "pyrowave-experimental")]
+async fn on_host_pyrowave_envelope(
+    state: &Arc<AppState>,
+    watcher: &str,
+    payload: &Envelope,
+    peer_ip: Option<std::net::IpAddr>,
+    direct: bool,
+) {
+    let (publisher, ready) = {
+        let inner = match state.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return,
+        };
+        let Some(session) = inner.pyrowave_publishers.get(watcher) else {
+            return;
+        };
+        if !current(&session.wire, payload) {
+            return;
+        }
+        if direct && (session.direct_peer.is_none() || session.direct_peer != peer_ip) {
+            return;
+        }
+        (Arc::clone(&session.publisher), session.remote_ready)
+    };
+    match payload.kind {
+        EnvelopeKind::Answer => {
+            if let Some(sdp) = payload.sdp.clone() {
+                if publisher
+                    .lock()
+                    .await
+                    .set_remote_answer(&sdp)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let direct = state.in_direct_room();
+                let me = own_member_id(state).unwrap_or_default();
+                let (pending, feed) = {
+                    let mut inner = match state.inner.lock() {
+                        Ok(inner) => inner,
+                        Err(_) => return,
+                    };
+                    match inner.pyrowave_publishers.get_mut(watcher) {
+                        Some(session) => {
+                            session.remote_ready = true;
+                            // Exactly one feed start per link: the first
+                            // answer wins. Synthetic links run the generator;
+                            // captured links consume the staged receiver once.
+                            let feed = if session.feed_started {
+                                None
+                            } else {
+                                session.feed_started = true;
+                                Some(session.capture_rx.take())
+                            };
+                            let wire = session.wire.clone();
+                            let peer = session.direct_peer;
+                            let queue = std::mem::take(&mut session.pending_remote);
+                            (drain_ready(queue, &wire, peer, &me, direct), feed)
+                        }
+                        None => return,
+                    }
+                };
+                if let Some(feed) = feed {
+                    match feed {
+                        Some(rx) => {
+                            let _ = publisher.lock().await.start_captured_feed(rx).await;
+                        }
+                        None => {
+                            let _ = publisher.lock().await.start_feed().await;
+                        }
+                    }
+                }
+                for candidate in pending {
+                    let _ = publisher
+                        .lock()
+                        .await
+                        .add_remote_candidate(&candidate)
+                        .await;
+                }
+            }
+        }
+        EnvelopeKind::Candidate => {
+            if let Some(candidate) = payload.candidate.clone() {
+                if ready {
+                    let publisher = {
+                        let inner = match state.inner.lock() {
+                            Ok(inner) => inner,
+                            Err(_) => return,
+                        };
+                        match inner.pyrowave_publishers.get(watcher) {
+                            Some(session) => Arc::clone(&session.publisher),
+                            None => return,
+                        }
+                    };
+                    let _ = publisher
+                        .lock()
+                        .await
+                        .add_remote_candidate(&candidate)
+                        .await;
+                } else {
+                    let me = own_member_id(state).unwrap_or_default();
+                    if let Ok(mut inner) = state.inner.lock() {
+                        if let Some(session) = inner.pyrowave_publishers.get_mut(watcher) {
+                            queue_pending(
+                                &mut session.pending_remote,
+                                PendingCandidate {
+                                    candidate,
+                                    wire: session.wire.clone(),
+                                    ip: peer_ip,
+                                    from: watcher.to_owned(),
+                                    to: me,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        EnvelopeKind::IceComplete => {
+            // Trickle closure from the watcher: redacted count only.
+            if let Ok(mut inner) = state.inner.lock() {
+                inner.media_counters.ice_complete += 1;
+            }
+        }
+        EnvelopeKind::Offer => {}
+    }
+}
+
+/// Experimental viewer-side PyroWave offer path (direct rooms only).
+/// Attribution and fence adoption already happened on the shared session
+/// above; this builds the guarded bridge viewer, answers through the core
+/// parsed exact-MIME gate (illegal codecs refused here, no fake fallback),
+/// drains queued trickle, and starts the present + forward tasks.
+#[cfg(feature = "pyrowave-experimental")]
+#[allow(clippy::too_many_arguments)]
+async fn on_viewer_pyrowave_offer(
+    state: &Arc<AppState>,
+    app: &Option<AppHandle>,
+    from: &str,
+    peer_ip: Option<std::net::IpAddr>,
+    ids: WireIds,
+    sdp: String,
+    direct: bool,
+    profile: Option<golive_core::pyrowave_profile::PyrowaveProfile>,
+) {
+    if !direct {
+        return;
+    }
+    let host_ip = match peer_ip {
+        Some(std::net::IpAddr::V4(ip)) => ip,
+        _ => return,
+    };
+    let room_route = match state
+        .inner
+        .lock()
+        .ok()
+        .and_then(|inner| match &inner.room_mode {
+            crate::RoomMode::Direct { route } => Some(route.clone()),
+            _ => None,
+        }) {
+        Some(route) => route,
+        None => return,
+    };
+    if crate::private_net::check_peer_on_link(room_route.local_ip(), host_ip).is_err() {
+        return;
+    }
+    let guard = match crate::AppState::direct_media_guard(&room_route).and_then(|guard| {
+        guard
+            .bind_peer_ip(host_ip)
+            .map(|_| guard)
+            .map_err(|_| "mídia P2P: par inválido".to_string())
+    }) {
+        Ok(guard) => std::sync::Arc::new(guard),
+        Err(_) => return,
+    };
+    #[cfg(target_os = "macos")]
+    let backend = Some(crate::pyrowave::bridge::native_backend());
+    #[cfg(not(target_os = "macos"))]
+    let backend: Option<crate::pyrowave::bridge::Backend> = None;
+    let Some(backend) = backend else {
+        return;
+    };
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    // The bridge builds and validates the guarded route from the bound
+    // guard itself; no second route is ever minted here.
+    let (viewer, early_answer) = match profile {
+        Some(profile) => match crate::pyrowave::bridge::Viewer::start_profiled(
+            guard, backend, profile, &sdp, event_tx,
+        )
+        .await
+        {
+            Ok((viewer, answer)) => (viewer, Some(answer)),
+            Err(_) => return,
+        },
+        None => match crate::pyrowave::bridge::Viewer::start(guard, backend, event_tx).await {
+            Ok(viewer) => (viewer, None),
+            Err(_) => return,
+        },
+    };
+    let viewer = Arc::new(tokio::sync::Mutex::new(viewer));
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let title = watcher_nickname(state, from);
+    // Present pump starts with the viewer: verified decode → existing
+    // window presenter + counters. It ends when stop() drains the frame
+    // queue, or early via the stored handle on teardown paths.
+    let present = spawn_pyro_present(
+        Arc::clone(state),
+        from.to_owned(),
+        title,
+        Arc::clone(&viewer),
+        Arc::clone(&alive),
+        profile.unwrap_or_else(|| {
+            golive_core::pyrowave_profile::PyrowaveProfile::new(
+                crate::pyrowave::WIDTH,
+                crate::pyrowave::HEIGHT,
+                crate::pyrowave::FPS,
+            )
+            .expect("legacy profile")
+        }),
+    );
+    {
+        let mut inner = match state.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => {
+                present.abort();
+                return;
+            }
+        };
+        let Some(session) = inner.viewers.get_mut(from) else {
+            present.abort();
+            return;
+        };
+        session.direct_peer = Some(std::net::IpAddr::V4(host_ip));
+        session.pyro = Some(crate::PyroWatchSlot {
+            viewer: Some(Arc::clone(&viewer)),
+            task: Some(present),
+            alive: Arc::clone(&alive),
+            profile: profile.unwrap_or_else(|| {
+                golive_core::pyrowave_profile::PyrowaveProfile::new(
+                    crate::pyrowave::WIDTH,
+                    crate::pyrowave::HEIGHT,
+                    crate::pyrowave::FPS,
+                )
+                .expect("legacy profile")
+            }),
+        });
+        let to = from.to_owned();
+        inner.tasks.push(spawn_pyro_watch_forward(
+            Arc::clone(state),
+            app.clone(),
+            event_rx,
+            to,
+        ));
+    }
+    let answer = if let Some(answer) = early_answer {
+        answer
+    } else {
+        let answer = viewer.lock().await.answer(&sdp).await;
+        match answer {
+            Ok(answer) => answer,
+            Err(_) => {
+                // Illegal codec (or malformed offer): fail closed. Abort the
+                // present pump, drop the slot, stop the viewer; the adopted
+                // fence stays for a lawful retry.
+                let taken =
+                    state.inner.lock().ok().and_then(|mut inner| {
+                        inner.viewers.get_mut(from).and_then(|s| s.pyro.take())
+                    });
+                if let Some(pyro) = taken {
+                    pyro.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(task) = pyro.task {
+                        task.abort();
+                    }
+                    if let Some(viewer) = pyro.viewer {
+                        viewer.lock().await.stop().await;
+                    }
+                }
+                return;
+            }
+        }
+    };
+    let direct = state.in_direct_room();
+    let me = own_member_id(state).unwrap_or_default();
+    let pending = {
+        let mut inner = match state.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return,
+        };
+        match inner.viewers.get_mut(from) {
+            Some(session) => {
+                session.remote_ready = true;
+                let wire = session.adopted.clone().unwrap_or_default();
+                let peer = session.direct_peer;
+                let queue = std::mem::take(&mut session.pending_remote);
+                drain_ready(queue, &wire, peer, &me, direct)
+            }
+            None => return,
+        }
+    };
+    for candidate in pending {
+        let _ = viewer.lock().await.add_remote_candidate(&candidate).await;
+    }
+    let envelope = envelope(&ids, EnvelopeKind::Answer, Some(answer), None);
+    if check_envelope(&envelope).is_ok() {
+        let inner = match state.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return,
+        };
+        if let Some(signal) = inner.signal.as_ref() {
+            let _ = signal.send_signal(from, &envelope);
+        }
+    }
+}
+
+/// Experimental viewer-side PyroWave trickle path: same pending queue and
+/// exact-fence drain as H264; attachment goes through the core validated
+/// gate on the bridge viewer.
+#[cfg(feature = "pyrowave-experimental")]
+async fn on_viewer_pyrowave_candidate(
+    state: &Arc<AppState>,
+    from: &str,
+    payload: &Envelope,
+    candidate: String,
+    peer_ip: Option<std::net::IpAddr>,
+) {
+    // Full wire identity straight from the candidate envelope (same as
+    // H264): the post-answer drain requires the exact fence.
+    let wire = WireIds {
+        session: payload.session.clone(),
+        share: payload.share.clone(),
+        link: payload.link.clone(),
+        attempt: payload.attempt.clone(),
+    };
+    let (adopted, ready, viewer) = {
+        let inner = match state.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return,
+        };
+        match inner.viewers.get(from) {
+            Some(session) => (
+                session.adopted.clone(),
+                session.remote_ready,
+                session.pyro.as_ref().and_then(|pyro| pyro.viewer.clone()),
+            ),
+            None => return,
+        }
+    };
+    match adopted {
+        None => {
+            let me = own_member_id(state).unwrap_or_default();
+            if let Ok(mut inner) = state.inner.lock() {
+                if let Some(session) = inner.viewers.get_mut(from) {
+                    queue_pending(
+                        &mut session.pending_remote,
+                        PendingCandidate {
+                            candidate,
+                            wire,
+                            ip: peer_ip,
+                            from: from.to_owned(),
+                            to: me,
+                        },
+                    );
+                }
+            }
+        }
+        Some(ids) => {
+            if ready {
+                if let Some(viewer) = viewer {
+                    let _ = viewer.lock().await.add_remote_candidate(&candidate).await;
+                }
+            } else {
+                let me = own_member_id(state).unwrap_or_default();
+                if let Ok(mut inner) = state.inner.lock() {
+                    if let Some(session) = inner.viewers.get_mut(from) {
+                        queue_pending(
+                            &mut session.pending_remote,
+                            PendingCandidate {
+                                candidate,
+                                wire: ids,
+                                ip: peer_ip,
+                                from: from.to_owned(),
+                                to: me,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Watch-side PyroWave forward: reuses the existing viewer trickle-out,
+/// gathering-complete, and connection helpers (adopted fence + watch
+/// target), driven by mapped core events. Stats stay local (no forced
+/// H264 shape).
+#[cfg(feature = "pyrowave-experimental")]
+fn spawn_pyro_watch_forward(
+    state: Arc<AppState>,
+    app: Option<AppHandle>,
+    mut events: mpsc::UnboundedReceiver<crate::pyrowave::bridge::StreamEvent>,
+    host: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            let Some(media) = crate::pyrowave::bridge::to_media_event(&event) else {
+                continue;
+            };
+            match media {
+                MediaEvent::IceCandidate { candidate } => {
+                    forward_viewer_candidate(&state, candidate, Some(&host)).await;
+                }
+                MediaEvent::IceGatheringComplete => {
+                    forward_viewer_gathering_complete(&state, Some(&host)).await;
+                }
+                MediaEvent::IceConnected => {
+                    let _first =
+                        apply_ice_connected(&state, ForwardTarget::Watch, None, Some(&host));
+                    emit(
+                        &app,
+                        "media-event",
+                        &serde_json::json!({"kind": "ice-connected"}),
+                    );
+                }
+                MediaEvent::Error(_) => {
+                    // Fatal viewer error: end the watch, mirroring the H264
+                    // Watch fail path (viewer/media/signal teardown).
+                    emit(&app, "media-event", &serde_json::json!({"kind": "error"}));
+                    let _ = state.unwatch(&host).await;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Present pump for a PyroWave watch: verified decode → existing window
+/// presenter + redacted counters. Ends when the viewer stops (close drains
+/// the frame queue) or the link dies.
+#[cfg(feature = "pyrowave-experimental")]
+fn spawn_pyro_present(
+    state: Arc<AppState>,
+    host: String,
+    title: String,
+    viewer: Arc<tokio::sync::Mutex<crate::pyrowave::bridge::Viewer>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    profile: golive_core::pyrowave_profile::PyrowaveProfile,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let presented = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        loop {
+            // Never hold the viewer lock across an await: try_lock plus the
+            // non-blocking drain keeps trickle ingest (which needs the same
+            // lock) deadlock-free while ICE is still negotiating. Teardown
+            // aborts this task and flips `alive`; either ends the loop.
+            let decoded = viewer
+                .try_lock()
+                .ok()
+                .and_then(|mut viewer| viewer.try_recv_frame());
+            match decoded {
+                Some(decoded) => {
+                    if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let non_black = crate::pyrowave::bridge::is_non_black_for(&decoded, profile);
+                    if let Ok(frame) = crate::pyrowave::bridge::to_presented_for(&decoded, profile)
+                    {
+                        push_present_frame(&state, &host, &title, &presented, frame, &alive);
+                    }
+                    bump_frame(&state, non_black);
+                }
+                None => {
+                    if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    })
 }
 
 /// Resolves a watched member id to a window title via the roster.
@@ -1303,12 +2589,47 @@ async fn on_viewer_envelope(
     app: &Option<AppHandle>,
     from: &str,
     payload: &Envelope,
+    peer_ip: Option<std::net::IpAddr>,
 ) {
     if from.trim().is_empty() {
         return;
     }
+    // Direct rooms pin the viewer to the host-attested sender IP. Only
+    // attributed frames pass: matching bound peer, or (for offer/candidate
+    // of a not-yet-adopted session) an attested peer to adopt/queue against.
+    // Anything unattributed, mismatched, or addressed without identity is
+    // dropped before touching session state; central ignores all of this.
+    let direct = state.in_direct_room();
+    if direct {
+        let bound = state.inner.lock().ok().and_then(|inner| {
+            inner
+                .viewers
+                .get(from)
+                .and_then(|session| session.direct_peer)
+        });
+        let attributable = matches!(
+            (&bound, peer_ip, &payload.kind),
+            (Some(bound), Some(peer), _) if bound == &peer
+        ) || matches!(
+            (&bound, peer_ip, &payload.kind),
+            (None, Some(_), EnvelopeKind::Offer | EnvelopeKind::Candidate)
+        );
+        if !attributable {
+            return;
+        }
+    }
     if payload.kind == EnvelopeKind::Candidate {
         if let Some(candidate) = payload.candidate.clone() {
+            #[cfg(feature = "pyrowave-experimental")]
+            if state.inner.lock().is_ok_and(|inner| {
+                inner
+                    .viewers
+                    .get(from)
+                    .is_some_and(|session| session.pyro.is_some())
+            }) {
+                on_viewer_pyrowave_candidate(state, from, payload, candidate, peer_ip).await;
+                return;
+            }
             let (adopted, ready, viewer) = {
                 let inner = match state.inner.lock() {
                     Ok(inner) => inner,
@@ -1325,9 +2646,29 @@ async fn on_viewer_envelope(
             };
             match adopted {
                 None => {
+                    // Legitimate attested candidate-before-first-offer of an
+                    // existing watch intent: queue WITHOUT opening anything
+                    // (no socket, no PC, no guard) — full wire identity from
+                    // the candidate envelope itself, so the post-answer drain
+                    // can require the exact fence.
+                    let me = own_member_id(state).unwrap_or_default();
                     if let Ok(mut inner) = state.inner.lock() {
                         if let Some(session) = inner.viewers.get_mut(from) {
-                            session.pending_remote.push(candidate);
+                            queue_pending(
+                                &mut session.pending_remote,
+                                PendingCandidate {
+                                    candidate,
+                                    wire: WireIds {
+                                        session: payload.session.clone(),
+                                        share: payload.share.clone(),
+                                        link: payload.link.clone(),
+                                        attempt: payload.attempt.clone(),
+                                    },
+                                    ip: peer_ip,
+                                    from: from.to_owned(),
+                                    to: me,
+                                },
+                            );
                         }
                     }
                 }
@@ -1340,9 +2681,21 @@ async fn on_viewer_envelope(
                             let _ = viewer.lock().await.add_remote_candidate(&candidate).await;
                         }
                         _ => {
+                            // Queue with the adopted wire identity; the
+                            // post-answer drain requires the exact fence.
+                            let me = own_member_id(state).unwrap_or_default();
                             if let Ok(mut inner) = state.inner.lock() {
                                 if let Some(session) = inner.viewers.get_mut(from) {
-                                    session.pending_remote.push(candidate);
+                                    queue_pending(
+                                        &mut session.pending_remote,
+                                        PendingCandidate {
+                                            candidate,
+                                            wire: ids.clone(),
+                                            ip: peer_ip,
+                                            from: from.to_owned(),
+                                            to: me,
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -1367,6 +2720,21 @@ async fn on_viewer_envelope(
         if !current(&ids, payload) {
             return;
         }
+        // Trickle closure from the host on a PyroWave watch: redacted
+        // count only. H264 receipts deliberately stay uncounted (existing
+        // behavior unchanged).
+        #[cfg(feature = "pyrowave-experimental")]
+        if payload.kind == EnvelopeKind::IceComplete {
+            if let Ok(mut inner) = state.inner.lock() {
+                if inner
+                    .viewers
+                    .get(from)
+                    .is_some_and(|session| session.pyro.is_some())
+                {
+                    inner.media_counters.ice_complete += 1;
+                }
+            }
+        }
         return;
     }
     let ids = WireIds {
@@ -1375,7 +2743,17 @@ async fn on_viewer_envelope(
         link: payload.link.clone(),
         attempt: payload.attempt.clone(),
     };
-    {
+    // Adopt the attempt, remembering the previous full wire identity to
+    // detect restarts. Direct-only semantics below, evaluated on the FULL
+    // wire IDs (not only the numeric attempt):
+    // - exact duplicate (identical session/share/link/attempt): harmless,
+    //   ignored when already answered, reprocessed compatibly otherwise;
+    // - conflicting same attempt (attempt equal but session/share/link
+    //   differ): refused outright, no mutation of the adopted link;
+    // - real new generation (anything else): stop the old guard and rebuild
+    //   fresh — never attach the old guard to a new attempt.
+    // Central keeps its legacy flow untouched.
+    let previous = {
         let mut inner = match state.inner.lock() {
             Ok(inner) => inner,
             Err(_) => return,
@@ -1383,7 +2761,66 @@ async fn on_viewer_envelope(
         let Some(session) = inner.viewers.get_mut(from) else {
             return;
         };
+        let previous = session.adopted.clone();
         session.adopted = Some(ids.clone());
+        previous.map(|adopted| (adopted, session.remote_ready))
+    };
+    if direct {
+        if let Some((previous_ids, was_ready)) = previous {
+            if previous_ids == ids {
+                if was_ready {
+                    // Duplicate exact: already answered, ignore.
+                    return;
+                }
+                // Same full identity, no answer yet: compatible reprocess.
+            } else if previous_ids.attempt == ids.attempt {
+                // Conflicting same attempt across a different link/session/
+                // share: refuse outright — adopt nothing, build nothing.
+                if let Ok(mut inner) = state.inner.lock() {
+                    if let Some(session) = inner.viewers.get_mut(from) {
+                        session.adopted = Some(previous_ids);
+                    }
+                }
+                return;
+            } else {
+                // Real new generation: stop the old guard now, clear the
+                // link; the build below creates a fresh guard bound to this
+                // frame's attested peer.
+                let mut old_viewer = None;
+                let mut old_alive = None;
+                #[cfg(feature = "pyrowave-experimental")]
+                let mut old_pyro = None;
+                if let Ok(mut inner) = state.inner.lock() {
+                    if let Some(session) = inner.viewers.get_mut(from) {
+                        old_viewer = session.viewer.take();
+                        old_alive = session.alive.take();
+                        #[cfg(feature = "pyrowave-experimental")]
+                        {
+                            old_pyro = session.pyro.take();
+                        }
+                        session.adopted = Some(ids.clone());
+                        session.direct_peer = None;
+                        session.pending_remote.clear();
+                        session.remote_ready = false;
+                        session.playback = None;
+                    }
+                }
+                if let Some(old) = old_viewer {
+                    old.lock().await.stop().await;
+                }
+                #[cfg(feature = "pyrowave-experimental")]
+                if let Some(pyro) = old_pyro {
+                    pyro.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(task) = pyro.task {
+                        task.abort();
+                    }
+                    if let Some(viewer) = pyro.viewer {
+                        viewer.lock().await.stop().await;
+                    }
+                }
+                drop(old_alive);
+            }
+        }
     }
     let has_viewer = {
         let inner = match state.inner.lock() {
@@ -1395,6 +2832,58 @@ async fn on_viewer_envelope(
             .get(from)
             .is_some_and(|session| session.viewer.is_some())
     };
+    // Route v2 before either legacy PyroWave or H264. A recognized v2
+    // subtype always remains in this branch, even when its fmtp is invalid.
+    #[cfg(feature = "pyrowave-experimental")]
+    if payload
+        .sdp
+        .as_deref()
+        .is_some_and(crate::pyrowave::looks_like_pyrowave_v2_offer)
+    {
+        if has_viewer {
+            state.session_log("pyrowave: mixed offer refused (h264 live)".to_string());
+            return;
+        }
+        let Some(sdp) = payload.sdp.clone() else {
+            return;
+        };
+        let profile = match crate::pyrowave::validate_pyrowave_v2_offer(&sdp) {
+            Ok(profile) => profile,
+            Err(_) => {
+                state.session_log("pyrowave v2 malformed offer refused".to_string());
+                return;
+            }
+        };
+        on_viewer_pyrowave_offer(state, app, from, peer_ip, ids, sdp, direct, Some(profile)).await;
+        return;
+    }
+    // Legacy exact-MIME validation remains in its v1 bridge entry point.
+    #[cfg(feature = "pyrowave-experimental")]
+    if payload
+        .sdp
+        .as_deref()
+        .is_some_and(crate::pyrowave::looks_like_pyrowave_offer)
+    {
+        if has_viewer {
+            state.session_log("pyrowave: mixed offer refused (h264 live)".to_string());
+            return;
+        }
+        let Some(sdp) = payload.sdp.clone() else {
+            return;
+        };
+        on_viewer_pyrowave_offer(state, app, from, peer_ip, ids, sdp, direct, None).await;
+        return;
+    }
+    #[cfg(feature = "pyrowave-experimental")]
+    if state.inner.lock().is_ok_and(|inner| {
+        inner
+            .viewers
+            .get(from)
+            .is_some_and(|session| session.pyro.is_some())
+    }) {
+        state.session_log("pyrowave: mixed offer refused (pyro live)".to_string());
+        return;
+    }
     let to = from.to_owned();
     if !has_viewer {
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1419,13 +2908,77 @@ async fn on_viewer_envelope(
             .map(|inner| inner.desktop.is_some())
             .unwrap_or(false)
             && std::env::var_os("GOLIVE_VIEWER_RGBA").is_none();
-        let viewer = match NativeViewer::start_with_audio_format(
-            None, event_tx, on_frame, on_audio, compact,
-        )
-        .await
-        {
-            Ok(viewer) => Arc::new(tokio::sync::Mutex::new(viewer)),
-            Err(_) => return,
+        // Direct rooms build the viewer on a guarded route bound to the
+        // host-attested sender IP (already validated above): no public ICE,
+        // no unattributed PC. Guard construction failure refuses the watch.
+        let direct_guard = if direct {
+            let host_ip = match peer_ip {
+                Some(std::net::IpAddr::V4(ip)) => ip,
+                _ => return,
+            };
+            let route = match state
+                .inner
+                .lock()
+                .ok()
+                .and_then(|inner| match &inner.room_mode {
+                    crate::RoomMode::Direct { route } => Some(route.clone()),
+                    _ => None,
+                }) {
+                Some(route) => route,
+                _ => return,
+            };
+            // Same-interface policy on our side too: the host must be
+            // on-link for the retained route (loopback explicitly allowed).
+            if crate::private_net::check_peer_on_link(route.local_ip(), host_ip).is_err() {
+                return;
+            }
+            let guard = match crate::AppState::direct_media_guard(&route).and_then(|guard| {
+                guard
+                    .bind_peer_ip(host_ip)
+                    .map(|_| guard)
+                    .map_err(|_| "mídia P2P: par inválido".to_string())
+            }) {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            let route = match golive_core::media::IceRoutePolicy::guarded_udp4(std::sync::Arc::new(
+                guard,
+            )) {
+                Ok(route) => route,
+                Err(_) => return,
+            };
+            Some((route, std::net::IpAddr::V4(host_ip)))
+        } else {
+            None
+        };
+        let viewer = match direct_guard {
+            Some((route, host_ip)) => {
+                match NativeViewer::start_with_audio_format_route(
+                    route, event_tx, on_frame, on_audio, compact,
+                )
+                .await
+                {
+                    Ok(viewer) => {
+                        if let Ok(mut inner) = state.inner.lock() {
+                            if let Some(session) = inner.viewers.get_mut(from) {
+                                session.direct_peer = Some(host_ip);
+                            }
+                        }
+                        Arc::new(tokio::sync::Mutex::new(viewer))
+                    }
+                    Err(_) => return,
+                }
+            }
+            None => {
+                match NativeViewer::start_with_audio_format(
+                    None, event_tx, on_frame, on_audio, compact,
+                )
+                .await
+                {
+                    Ok(viewer) => Arc::new(tokio::sync::Mutex::new(viewer)),
+                    Err(_) => return,
+                }
+            }
         };
         {
             let mut inner = match state.inner.lock() {
@@ -1460,6 +3013,28 @@ async fn on_viewer_envelope(
             ));
         }
     }
+    // Gamepad attach (headless integration + explicit production opt-in):
+    // same guarded PC, before the answer. Attaches only when the viewer
+    // opted in via diagnostics or production; anything else (central,
+    // unarmed, already attached) keeps the media-only path.
+    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    if direct && crate::gamepad_control::gamepad_viewer_opted_in(&state) {
+        let attached = {
+            let inner = match state.inner.lock() {
+                Ok(inner) => inner,
+                Err(_) => return,
+            };
+            inner
+                .viewers
+                .get(from)
+                .and_then(|session| session.viewer.clone())
+        };
+        if let Some(viewer) = attached {
+            if let Err(e) = viewer.lock().await.attach_gamepad_channels() {
+                state.session_log(format!("gamepad viewer attach refused: {e:?}"));
+            }
+        }
+    }
     let viewer = {
         let inner = match state.inner.lock() {
             Ok(inner) => inner,
@@ -1479,6 +3054,11 @@ async fn on_viewer_envelope(
     let answer = viewer.lock().await.set_remote_offer(&sdp).await;
     match answer {
         Ok(answer) => {
+            // Drain only the exact current attempt (and, on direct links,
+            // the attributed peer): stale or mismatched entries are dropped,
+            // never attached to this guard.
+            let direct = state.in_direct_room();
+            let me = own_member_id(state).unwrap_or_default();
             let pending = {
                 let mut inner = match state.inner.lock() {
                     Ok(inner) => inner,
@@ -1487,7 +3067,10 @@ async fn on_viewer_envelope(
                 match inner.viewers.get_mut(from) {
                     Some(session) => {
                         session.remote_ready = true;
-                        std::mem::take(&mut session.pending_remote)
+                        let wire = session.adopted.clone().unwrap_or_default();
+                        let peer = session.direct_peer;
+                        let queue = std::mem::take(&mut session.pending_remote);
+                        drain_ready(queue, &wire, peer, &me, direct)
                     }
                     None => return,
                 }
@@ -1829,6 +3412,9 @@ mod present_respawn_tests {
                     alive: Some(Arc::clone(&alive)),
                     remote_ready: false,
                     pending_remote: Vec::new(),
+                    direct_peer: None,
+                    #[cfg(feature = "pyrowave-experimental")]
+                    pyro: None,
                 },
             );
             let (window, push) =
@@ -2023,6 +3609,7 @@ mod rewatch_tests {
                     wire: WireIds::default(),
                     remote_ready: false,
                     pending_remote: Vec::new(),
+                    direct_peer: None,
                     bridge: None,
                 },
             );
@@ -2121,11 +3708,14 @@ mod rewatch_tests {
                     alive: None,
                     remote_ready: false,
                     pending_remote: Vec::new(),
+                    direct_peer: None,
+                    #[cfg(feature = "pyrowave-experimental")]
+                    pyro: None,
                 },
             );
             fence
         };
-        on_watch(&state, &None, "peer").await;
+        on_watch(&state, &None, "peer", None).await;
         let connected = state
             .inner
             .lock()
@@ -2218,7 +3808,7 @@ mod rewatch_tests {
         seed_synthetic_template(&state).await;
 
         // share → watch → connected → frames (template adoption path).
-        on_watch(&state, &None, "w1").await;
+        on_watch(&state, &None, "w1", None).await;
         {
             let inner = state.inner.lock().expect("state lock");
             assert!(inner.publishers.contains_key("w1"), "first watch adopts");
@@ -2229,7 +3819,7 @@ mod rewatch_tests {
         let frames1 = wait_for_keyframes(&state, 0, 20).await;
 
         // A second concurrent peer builds FRESH (previously silent-refuse).
-        on_watch(&state, &None, "w2").await;
+        on_watch(&state, &None, "w2", None).await;
         {
             let inner = state.inner.lock().expect("state lock");
             assert!(
@@ -2260,7 +3850,7 @@ mod rewatch_tests {
         }
 
         // re-watch → NEW offer-capable publisher → connected → frames again.
-        on_watch(&state, &None, "w1").await;
+        on_watch(&state, &None, "w1", None).await;
         {
             let inner = state.inner.lock().expect("state lock");
             assert!(
@@ -2431,5 +4021,667 @@ mod retired_events_tests {
     fn watchdog_never_arms_on_host_share_path() {
         assert!(watchdog_applies_to(ForwardTarget::Watch));
         assert!(!watchdog_applies_to(ForwardTarget::Share));
+    }
+}
+
+#[cfg(test)]
+mod direct_attribution_tests {
+    use super::*;
+    use crate::private_net::PrivateRoute;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    const PEER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
+
+    fn wire(attempt: &str) -> WireIds {
+        WireIds {
+            session: "1".into(),
+            share: "2".into(),
+            link: "w".into(),
+            attempt: attempt.into(),
+        }
+    }
+
+    fn pending(candidate: &str, wire: WireIds, ip: Option<IpAddr>) -> PendingCandidate {
+        PendingCandidate {
+            candidate: candidate.into(),
+            wire,
+            ip,
+            from: "peer".into(),
+            to: "self".into(),
+        }
+    }
+
+    fn offer(attempt: &str) -> Envelope {
+        Envelope {
+            kind: EnvelopeKind::Offer,
+            session: "1".into(),
+            share: "2".into(),
+            link: "w".into(),
+            attempt: attempt.into(),
+            sdp: Some("v=0".into()),
+            candidate: None,
+        }
+    }
+
+    fn candidate_envelope(attempt: &str) -> Envelope {
+        Envelope {
+            kind: EnvelopeKind::Candidate,
+            session: "1".into(),
+            share: "2".into(),
+            link: "w".into(),
+            attempt: attempt.into(),
+            sdp: None,
+            candidate: Some("candidate:1 1 udp 1 127.0.0.1 5000 typ host".into()),
+        }
+    }
+
+    #[test]
+    fn drain_keeps_only_exact_attempt_and_peer() {
+        let me = "self";
+        let peer = Some(IpAddr::V4(PEER));
+        let mut other_link = wire("2");
+        other_link.link = "other-link".into();
+        let queue = vec![
+            pending("fresh", wire("2"), peer),
+            pending("stale", wire("1"), peer),
+            pending("naked", WireIds::default(), None),
+            pending(
+                "foreign",
+                wire("2"),
+                Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))),
+            ),
+            pending("wrong-to", wire("2"), peer),
+            pending("wrong-link", other_link, peer),
+        ];
+        // Rewrite the wrong-recipient entry's `to` to prove the filter.
+        let mut queue = queue;
+        queue[4].to = "other".into();
+        let kept = drain_ready(queue, &wire("2"), peer, me, true);
+        assert_eq!(kept, vec!["fresh".to_string()]);
+    }
+
+    #[test]
+    fn central_drain_keeps_legacy_behavior() {
+        let queue = vec![
+            pending("a", wire("9"), None),
+            pending("b", WireIds::default(), None),
+        ];
+        let kept = drain_ready(queue, &wire("9"), None, "self", false);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn queue_ignores_exact_duplicates() {
+        let mut queue = Vec::new();
+        let entry = pending("c", wire("1"), Some(IpAddr::V4(PEER)));
+        queue_pending(&mut queue, entry.clone());
+        queue_pending(&mut queue, entry);
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn queue_is_bounded_per_link() {
+        use crate::MAX_PENDING_CANDIDATES;
+        let mut queue = Vec::new();
+        for n in 0..(MAX_PENDING_CANDIDATES + 10) {
+            queue_pending(
+                &mut queue,
+                PendingCandidate {
+                    candidate: format!("candidate:{n} 1 udp 1 127.0.0.1 5000 typ host"),
+                    wire: wire("7"),
+                    ip: Some(IpAddr::V4(PEER)),
+                    from: "peer".into(),
+                    to: "self".into(),
+                },
+            );
+        }
+        assert_eq!(queue.len(), MAX_PENDING_CANDIDATES);
+        // Oldest evicted, newest kept.
+        assert!(!queue
+            .iter()
+            .any(|entry| entry.candidate == "candidate:0 1 udp 1 127.0.0.1 5000 typ host"));
+        assert!(queue.iter().any(|entry| entry.candidate
+            == format!(
+                "candidate:{} 1 udp 1 127.0.0.1 5000 typ host",
+                MAX_PENDING_CANDIDATES + 9
+            )));
+    }
+
+    #[tokio::test]
+    async fn wrong_recipient_watch_is_dropped() {
+        // No session at all: any `to` mismatches, so the watch intent dies
+        // before touching the owner (no fence, no publisher, no offer).
+        let state = Arc::new(AppState::new());
+        on_direct_watch(&state, &None, "watcher", "someone-else", PEER).await;
+        assert!(state.inner.lock().unwrap().publishers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wrong_recipient_envelope_is_dropped() {
+        // Same recipient gate on the envelope path: a frame addressed to
+        // someone else never reaches a viewer, even a live one.
+        let state = direct_state();
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.viewers.insert(
+                "host".into(),
+                watch_session(Some(wire("1")), Some(IpAddr::V4(PEER))),
+            );
+        }
+        on_direct_envelope(&state, &None, "host", "someone-else", PEER, &offer("1")).await;
+        let inner = state.inner.lock().unwrap();
+        let session = inner.viewers.get("host").unwrap();
+        // Dropped before any link state could change: no viewer built, no
+        // re-adoption, no queued candidates.
+        assert!(session.viewer.is_none(), "no viewer built for wrong to");
+        assert_eq!(
+            session.adopted.as_ref().map(|ids| ids.attempt.as_str()),
+            Some("1"),
+            "no re-adoption for wrong to"
+        );
+        assert!(session.pending_remote.is_empty());
+    }
+
+    fn direct_state() -> Arc<AppState> {
+        let state = Arc::new(AppState::new());
+        let route = PrivateRoute::for_local(Ipv4Addr::LOCALHOST).expect("loopback route");
+        state.inner.lock().unwrap().room_mode = crate::RoomMode::Direct { route };
+        state
+    }
+
+    fn watch_session(adopted: Option<WireIds>, peer: Option<IpAddr>) -> crate::WatchSession {
+        crate::WatchSession {
+            playback: None,
+            fence: golive_core::owner::Fence::idle(),
+            viewer: None,
+            adopted,
+            alive: None,
+            remote_ready: false,
+            pending_remote: Vec::new(),
+            direct_peer: peer,
+            #[cfg(feature = "pyrowave-experimental")]
+            pyro: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_offer_candidates_queue_without_opening_guards() {
+        // Attested pre-offer trickle of an existing watch intent queues with
+        // full identity — no socket, PC, or guard is opened by queueing.
+        // The post-answer drain admits only the exact fence.
+        let direct = direct_state();
+        {
+            let mut inner = direct.inner.lock().unwrap();
+            inner
+                .viewers
+                .insert("host".into(), watch_session(None, None));
+        }
+        on_viewer_envelope(
+            &direct,
+            &None,
+            "host",
+            &candidate_envelope("1"),
+            Some(IpAddr::V4(PEER)),
+        )
+        .await;
+        {
+            let inner = direct.inner.lock().unwrap();
+            let session = inner.viewers.get("host").unwrap();
+            assert_eq!(session.pending_remote.len(), 1, "queued, not dropped");
+            assert!(session.viewer.is_none(), "no PC opened by queueing");
+            assert!(session.direct_peer.is_none(), "no guard bound by queueing");
+        }
+
+        // Central: identical setup queues (legacy behavior preserved).
+        let central = Arc::new(AppState::new());
+        {
+            let mut inner = central.inner.lock().unwrap();
+            inner
+                .viewers
+                .insert("host".into(), watch_session(None, None));
+        }
+        on_viewer_envelope(&central, &None, "host", &candidate_envelope("1"), None).await;
+        assert_eq!(
+            central
+                .inner
+                .lock()
+                .unwrap()
+                .viewers
+                .get("host")
+                .unwrap()
+                .pending_remote
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn viewer_offer_new_attempt_rebuilds_duplicate_ignored() {
+        // New attempt on a live viewer: guard stops, link resets, rebuild
+        // proceeds (fresh guard bound to the new attested peer).
+        let state = direct_state();
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let mut session = watch_session(Some(wire("1")), Some(IpAddr::V4(PEER)));
+            session.remote_ready = true;
+            session.pending_remote.push(pending(
+                "stale",
+                wire("1"),
+                Some(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))),
+            ));
+            inner.viewers.insert("host".into(), session);
+        }
+        // Duplicate exact (same attempt, already answered): ignored, queue kept.
+        on_viewer_envelope(&state, &None, "host", &offer("1"), Some(IpAddr::V4(PEER))).await;
+        {
+            let inner = state.inner.lock().unwrap();
+            let session = inner.viewers.get("host").unwrap();
+            assert_eq!(session.adopted.as_ref().unwrap().attempt, "1");
+            assert_eq!(session.pending_remote.len(), 1);
+        }
+        // Real new attempt: adopted advances, stale queue drops. (The
+        // rebuild itself is covered by the rewatch flow in the fixture;
+        // here we assert the fail-closed link reset, which needs no PC.)
+        // Note: the offer arm proceeds to build a viewer after the reset;
+        // a build failure there is orthogonal and returns quietly.
+        on_viewer_envelope(&state, &None, "host", &offer("2"), Some(IpAddr::V4(PEER))).await;
+        {
+            let inner = state.inner.lock().unwrap();
+            let session = inner.viewers.get("host").unwrap();
+            assert_eq!(session.adopted.as_ref().unwrap().attempt, "2");
+            // No stale entry survives the attempt change, whether or not a
+            // fresh viewer finished building below.
+            assert!(session
+                .pending_remote
+                .iter()
+                .all(|entry| entry.wire.attempt == "2"));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gamepad-diagnostics"))]
+mod gamepad_diag_tests {
+    use super::*;
+    use crate::private_net::PrivateRoute;
+    use golive_core::state::ShareState;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn live_direct_state() -> Arc<AppState> {
+        let state = Arc::new(AppState::new());
+        {
+            let inner = state.inner.lock().expect("state lock");
+            let join = inner.owner.begin_join().expect("begin_join");
+            inner.owner.complete_opened(&join).expect("opened");
+            let start = inner.owner.begin_share_start().expect("begin_share_start");
+            inner
+                .owner
+                .complete_share_live(&start)
+                .expect("complete live");
+        }
+        {
+            let mut inner = state.inner.lock().expect("state lock");
+            inner.room_mode = crate::RoomMode::Direct {
+                route: PrivateRoute::for_local(Ipv4Addr::LOCALHOST).expect("loopback route"),
+            };
+            inner.share_source = Some(crate::ShareSource::Synthetic);
+            inner.share_profile = Some(crate::EffectiveQuality {
+                profile: golive_core::media::Quality::P720.profile(),
+                generation: 0,
+            });
+        }
+        state
+    }
+
+    /// The fifth concurrent watcher keeps its full media session while the
+    /// gamepad owner refuses it: attach/registration failure must never
+    /// break the offer path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn direct_watch_builds_guarded_publisher_without_gamepad() {
+        // Baseline: the direct on_watch path alone (no gamepad arming) must
+        // complete. If this hangs, the stall is in adoption, not gamepad.
+        let state = live_direct_state();
+        {
+            let mut inner = state.inner.lock().expect("state lock");
+            inner.share_source = Some(crate::ShareSource::Synthetic);
+            inner.share_profile = Some(crate::EffectiveQuality {
+                profile: golive_core::media::Quality::P720.profile(),
+                generation: 0,
+            });
+        }
+        eprintln!("[gpdiag] baseline on_watch");
+        on_watch(
+            &state,
+            &None,
+            "w0",
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        )
+        .await;
+        eprintln!("[gpdiag] baseline watched");
+        assert!(state
+            .inner
+            .lock()
+            .expect("state lock")
+            .publishers
+            .contains_key("w0"));
+        on_unwatch(&state, "w0").await;
+        state.stop_share().await.expect("stop");
+        state.leave().await.expect("leave");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fifth_watcher_keeps_media_when_gamepad_full() {
+        eprintln!("[gpdiag] start");
+        let state = live_direct_state();
+        eprintln!("[gpdiag] arming");
+        state.gamepad_diag_arm().await.expect("arm broadcaster");
+        for n in 1..=5u8 {
+            eprintln!("[gpdiag] on_watch w{n}");
+            on_watch(
+                &state,
+                &None,
+                &format!("w{n}"),
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            )
+            .await;
+            eprintln!("[gpdiag] watched w{n}");
+        }
+        {
+            let inner = state.inner.lock().expect("state lock");
+            assert_eq!(
+                inner.publishers.len(),
+                5,
+                "every watcher keeps its media session"
+            );
+        }
+        // Grants need open input data channels (connected peers): this
+        // headless harness has none, so the session refuses them fail-closed
+        // here by design (`NotOpen`). Live grant/apply is proven by the
+        // headless room integration test; owner capacity by its own unit
+        // tests. What this level proves: the refused fifth watcher was never
+        // registered, so its grant fails closed too — while its media lives.
+        eprintln!("[gpdiag] grant w5 (expect refuse)");
+        assert!(
+            state.gamepad_grant("w5").await.is_err(),
+            "fifth grant refused (never registered; owner full)"
+        );
+        // The refused watcher still has a live, offer-capable publisher.
+        let fifth = {
+            let inner = state.inner.lock().expect("state lock");
+            Arc::clone(
+                &inner
+                    .publishers
+                    .get("w5")
+                    .expect("fifth watcher session kept")
+                    .publisher,
+            )
+        };
+        eprintln!("[gpdiag] fifth offer");
+        fifth
+            .lock()
+            .await
+            .create_offer()
+            .await
+            .expect("fifth PC still offers");
+        eprintln!("[gpdiag] unwatch all");
+        for n in 1..=5u8 {
+            on_unwatch(&state, &format!("w{n}")).await;
+        }
+        eprintln!("[gpdiag] stop_share");
+        state.stop_share().await.expect("stop");
+        eprintln!("[gpdiag] leave");
+        state.leave().await.expect("leave");
+        eprintln!("[gpdiag] done");
+    }
+}
+
+/// Stale-share-forward regression: a queued event from a replaced link must
+/// never act on the replacement, while a current terminal event still stops
+/// the share. Deterministic: publishers are real (loopback guards, native
+/// backend) but no capture, no signal, and no OS contact is involved — the
+/// test drives each forward task's own event channel directly.
+#[cfg(all(test, feature = "pyrowave-experimental", target_os = "macos"))]
+mod pyro_origin_tests {
+    use super::*;
+    use crate::pyrowave::bridge::{self, StreamEvent};
+    use golive_core::ids::{AttemptId, LinkId, SessionId, ShareId};
+    use golive_core::media::GuardedUdp;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+    use std::time::Duration;
+
+    fn fence(attempt: u128) -> Fence {
+        Fence {
+            session: SessionId(11),
+            share: Some(ShareId(17)),
+            link: Some(LinkId(31)),
+            attempt: AttemptId(attempt),
+        }
+    }
+
+    fn wire(attempt: &str) -> WireIds {
+        WireIds {
+            session: "11".to_owned(),
+            share: "17".to_owned(),
+            link: "w".to_owned(),
+            attempt: attempt.to_owned(),
+        }
+    }
+
+    fn bound_guard() -> Arc<GuardedUdp> {
+        let sock =
+            std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let guard = Arc::new(GuardedUdp::from_std(sock).expect("guard"));
+        guard.bind_peer_ip(Ipv4Addr::LOCALHOST).expect("bind peer");
+        guard
+    }
+
+    fn live_pyro_state() -> Arc<AppState> {
+        let state = Arc::new(AppState::new());
+        {
+            let inner = state.inner.lock().expect("state lock");
+            let join = inner.owner.begin_join().expect("begin_join");
+            inner.owner.complete_opened(&join).expect("opened");
+            let start = inner.owner.begin_share_start().expect("begin_share_start");
+            inner.owner.complete_share_live(&start).expect("live");
+        }
+        {
+            let mut inner = state.inner.lock().expect("state lock");
+            inner.pyrowave_share = Some(crate::PyroShareMode {
+                source: crate::PyroVideoSource::Synthetic,
+                profile: golive_core::pyrowave_profile::PyrowaveProfile::new(640, 360, 30).unwrap(),
+                profiled: false,
+            });
+        }
+        state
+    }
+
+    /// Inserts a pyro link session and spawns its share-forward task,
+    /// returning the test-side event sender, the task handle, and the
+    /// publisher Arc for identity assertions.
+    async fn insert_link(
+        state: &Arc<AppState>,
+        fence_value: Fence,
+        wire_value: WireIds,
+    ) -> (
+        mpsc::UnboundedSender<StreamEvent>,
+        tokio::task::JoinHandle<()>,
+        Arc<tokio::sync::Mutex<bridge::Publisher>>,
+    ) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let test_tx = event_tx.clone();
+        let publisher = bridge::Publisher::start(bound_guard(), bridge::native_backend(), event_tx)
+            .await
+            .expect("publisher starts on loopback guard");
+        let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+        let origin: PyroPublisherOrigin = Arc::downgrade(&publisher);
+        {
+            let mut inner = state.inner.lock().expect("state lock");
+            inner.pyrowave_publishers.insert(
+                "w".to_owned(),
+                crate::PyroPublishSession {
+                    publisher: Arc::clone(&publisher),
+                    owner_fence: fence_value,
+                    wire: wire_value.clone(),
+                    remote_ready: true,
+                    pending_remote: Vec::new(),
+                    direct_peer: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    feed_started: true,
+                    capture_rx: None,
+                    bridge: None,
+                },
+            );
+        }
+        let task = spawn_pyro_share_forward(
+            Arc::clone(state),
+            None,
+            event_rx,
+            "w".to_owned(),
+            origin,
+            fence_value,
+            wire_value,
+        );
+        (test_tx, task, publisher)
+    }
+
+    fn live_map_publisher(state: &Arc<AppState>) -> Arc<tokio::sync::Mutex<bridge::Publisher>> {
+        state
+            .inner
+            .lock()
+            .expect("state lock")
+            .pyrowave_publishers
+            .get("w")
+            .expect("link present")
+            .publisher
+            .clone()
+    }
+
+    async fn until_state(msg: &str, mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if cond() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(msg);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_terminal_and_link_errors_cannot_hit_replacement() {
+        let state = live_pyro_state();
+
+        // Link 1 live with its forward task running.
+        let (old_tx, old_task, _old_publisher) = insert_link(&state, fence(1), wire("1")).await;
+
+        // Rewatch replaces the link (new fence + attempt + publisher) while
+        // the old forward task is still alive with queued events.
+        let (_new_tx, _new_task, new_publisher) = insert_link(&state, fence(2), wire("2")).await;
+
+        // Stale terminal event from the replaced link: must be ignored —
+        // the replacement and the live share are untouched, and the stale
+        // task ends instead of hanging around. Joining the stale task first
+        // proves it consumed the queued event before we assert.
+        old_tx
+            .send(StreamEvent::Error(bridge::CAPTURE_ENDED.into()))
+            .expect("queue stale terminal");
+        tokio::time::timeout(Duration::from_secs(5), old_task)
+            .await
+            .expect("stale forward task ends")
+            .expect("task join");
+        assert!(
+            state.inner.lock().is_ok_and(|inner| {
+                inner.pyrowave_share.is_some()
+                    && inner
+                        .pyrowave_publishers
+                        .get("w")
+                        .is_some_and(|session| Arc::ptr_eq(&session.publisher, &new_publisher))
+            }),
+            "replacement survives stale terminal"
+        );
+        assert!(
+            state.get_snapshot().expect("snapshot").share.id.is_some(),
+            "share stays live after stale terminal"
+        );
+
+        // Stale ordinary link error from a superseded task is equally inert:
+        // supersede the live link once more, then feed the now-stale
+        // channel. Joining first proves consumption before asserting.
+        let (live_tx, live_task, live_publisher) = {
+            let (decoy_tx, decoy_task, _) = insert_link(&state, fence(9), wire("9")).await;
+            let live = insert_link(&state, fence(3), wire("3")).await;
+            // The decoy task is now stale (map holds the live link).
+            decoy_tx
+                .send(StreamEvent::Error("ice failed".into()))
+                .expect("queue stale link error");
+            tokio::time::timeout(Duration::from_secs(5), decoy_task)
+                .await
+                .expect("superseded forward task ends")
+                .expect("task join");
+            live
+        };
+        assert!(
+            state.inner.lock().is_ok_and(|inner| {
+                inner.pyrowave_share.is_some()
+                    && inner
+                        .pyrowave_publishers
+                        .get("w")
+                        .is_some_and(|session| Arc::ptr_eq(&session.publisher, &live_publisher))
+            }),
+            "replacement survives stale link error"
+        );
+
+        // Current ordinary error still tears down exactly its own link
+        // (share stays live for an explicit rewatch).
+        live_tx
+            .send(StreamEvent::Error("ice failed".into()))
+            .expect("current link error");
+        tokio::time::timeout(Duration::from_secs(5), live_task)
+            .await
+            .expect("current forward task ends")
+            .expect("task join");
+        until_state("current link torn down", || {
+            state
+                .inner
+                .lock()
+                .map(|inner| inner.pyrowave_publishers.is_empty())
+                .unwrap_or(false)
+        })
+        .await;
+        assert!(
+            state
+                .inner
+                .lock()
+                .expect("state lock")
+                .pyrowave_share
+                .is_some(),
+            "link-only error keeps the share live"
+        );
+        assert!(
+            state.get_snapshot().expect("snapshot").share.id.is_some(),
+            "share stays live after link-only teardown"
+        );
+
+        // Current terminal error still ends + announces the share.
+        let (term_tx, term_task, _) = insert_link(&state, fence(4), wire("4")).await;
+        term_tx
+            .send(StreamEvent::Error(bridge::CAPTURE_ENDED.into()))
+            .expect("current terminal");
+        until_state("terminal error stops the share", || {
+            state
+                .inner
+                .lock()
+                .map(|inner| inner.pyrowave_share.is_none() && inner.pyrowave_publishers.is_empty())
+                .unwrap_or(false)
+        })
+        .await;
+        assert!(
+            state.get_snapshot().expect("snapshot").share.id.is_none(),
+            "terminal error clears the share"
+        );
+        tokio::time::timeout(Duration::from_secs(5), term_task)
+            .await
+            .expect("terminal forward task ends")
+            .expect("task join");
     }
 }

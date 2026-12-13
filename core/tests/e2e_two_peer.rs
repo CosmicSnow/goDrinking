@@ -807,6 +807,10 @@ async fn run_two_peer(
     let host_media = Publisher::start(source.try_clone().expect("restartable"), Quality::P720, no_stun(), host_tx)
         .await
         .map_err(|e| format!("publisher: {e}"))?;
+    assert!(
+        host_media.selected_ice_route().await.is_none(),
+        "no selected route before negotiation"
+    );
     host_owner
         .complete_share_live(&share_fence)
         .map_err(|e| format!("{e:?}"))?;
@@ -902,6 +906,31 @@ async fn run_two_peer(
     // Negotiation + ICE + first flow (candidates inject at receipt).
     if let Err(missing) = negotiate_and_flow(&mut world, &fail).await {
         return Err(missing);
+    }
+    let host_route = match world.host.media.as_ref() {
+        Some(media) => media.selected_ice_route().await,
+        None => None,
+    };
+    let viewer_route = match world.viewer.media.as_ref() {
+        Some(media) => media.selected_ice_route().await,
+        None => None,
+    };
+    let host_route = host_route.expect("connected host must have a nominated ICE route");
+    let viewer_route = viewer_route.expect("connected viewer must have a nominated ICE route");
+    for candidate in [
+        host_route.local,
+        host_route.remote,
+        viewer_route.local,
+        viewer_route.remote,
+    ] {
+        assert!(
+            matches!(
+                candidate.kind,
+                golive_core::media::IceCandidateKind::Host
+                    | golive_core::media::IceCandidateKind::PeerReflexive
+            ),
+            "no-STUN direct link should select host or peer-reflexive candidates"
+        );
     }
 
     if matches!(source, VideoSource::MovieFile(_)) {

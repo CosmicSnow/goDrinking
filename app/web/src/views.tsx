@@ -9,21 +9,25 @@
 import { useEffect, useRef, useState } from "react";
 import { version as APP_VERSION } from "../package.json";
 import { StreamPlayer } from "./StreamPlayer";
+import { PlayTogether, type PlayTogetherWatcher } from "./PlayTogether";
 import { PreviewPlayer, SelfViewPlayer, useAppFocus } from "./PreviewPlayer";
 import { isTauri, playerMuteAll, previewStop } from "./api";
 import type { UpdateInfo } from "./update";
 import type {
   AudioApp,
   CapabilitySet,
+  ConnMode,
   EffectiveQuality,
   LinkState,
   LinkStats,
   OwnerSnapshot,
+  P2pPeer,
   RoomMember,
   SalaState,
   ShareState,
   SourceInfo,
   ViewerStats,
+  VideoCodecCapabilities,
 } from "./api";
 
 // ---------------------------------------------------------------------------
@@ -70,8 +74,20 @@ export function visibleAudioApps(
 export const NICKNAME_STORAGE_KEY = "golive.nickname";
 /** Chave do "Servidor" no localStorage (ausente = DEFAULT_SERVER do App). */
 export const SERVER_STORAGE_KEY = "golive.server";
+/** Chave da forma de conexão no localStorage ("central" | "p2p-direct"; ausente = central). */
+export const CONN_MODE_STORAGE_KEY = "golive.connMode";
 /** Chave do tile "Você" no palco ("1" visível / "0" oculto; ausente = visível). */
 export const SELFVIEW_STORAGE_KEY = "golive.selfview";
+
+/** Lê a forma de conexão (qualquer valor estranho volta para central). */
+export function readConnMode(): ConnMode {
+  return readStoredSetting(CONN_MODE_STORAGE_KEY) === "p2p-direct" ? "p2p-direct" : "central";
+}
+
+/** Persiste a forma de conexão (silencioso sem storage). */
+export function writeConnMode(mode: ConnMode): void {
+  writeStoredSetting(CONN_MODE_STORAGE_KEY, mode);
+}
 
 /** Pref do self-view: visível por padrão; só "0" explícito oculta. */
 export function readSelfviewPref(): boolean {
@@ -174,6 +190,41 @@ export function validateCode(code: string): string | null {
   return null;
 }
 
+/** Nome da sala P2P (curto, sem segredo; vazio cai no default do host). */
+export function validateRoomName(roomName: string): string | null {
+  const name = roomName.trim();
+  if (name === "") return null;
+  if (name.length > 48) return "Sala: até 48 caracteres.";
+  return null;
+}
+
+/** `IP:porta` IPv4 (único caminho garantido sobre ZeroTier). */
+export function validateHostPort(hostPort: string): string | null {
+  const raw = hostPort.trim();
+  const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(raw);
+  if (!match) return "Endereço: use IP:porta (ex.: 10.147.20.5:18790).";
+  const octets = match[1].split(".").map(Number);
+  if (octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255))
+    return "Endereço: IP inválido (ex.: 10.147.20.5:18790).";
+  const port = Number(match[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    return "Endereço: porta de 1 a 65535.";
+  return null;
+}
+
+/** Anúncio P2P expira no visual após 10s sem anúncio fresco. */
+export const P2P_PEER_STALE_MS = 10_000;
+
+export function isPeerStale(peer: P2pPeer, nowMs = Date.now()): boolean {
+  if (typeof peer.seenAt !== "number") return false;
+  return nowMs - peer.seenAt > P2P_PEER_STALE_MS;
+}
+
+/** Rótulo `IP:porta` do anúncio (host + porta do backend). */
+export function peerAddrLabel(peer: P2pPeer): string {
+  return `${peer.host}:${peer.port}`;
+}
+
 export function validateSource(source: string): string | null {
   const raw = source.trim();
   if (raw === "synthetic") return null;
@@ -187,6 +238,28 @@ export function validateSource(source: string): string | null {
   }
   if (raw.startsWith("combo:")) return validateCombo(raw);
   return "Fonte: 'synthetic', 'movie:/caminho', 'display:<id>', 'window:<id>', 'camera:<id>' ou 'combo:display:<id>+camera:<cid>'.";
+}
+
+/** PyroWave accepts only the synthetic test pattern or one identified capture source. */
+export function isPyrowaveSource(source: string): boolean {
+  const raw = source.trim();
+  if (raw === "synthetic") return true;
+  for (const prefix of ["display:", "window:"] as const) {
+    if (raw.startsWith(prefix)) {
+      const id = raw.slice(prefix.length).trim();
+      return id.length > 0 && !/[\s/]/.test(id);
+    }
+  }
+  return false;
+}
+
+export type PyrowaveProfile = { width: number; height: number; fps: number };
+export function choosePyrowaveProfile(profiles: PyrowaveProfile[] | undefined, width?: number, fps?: number): PyrowaveProfile | null {
+  if (!profiles?.length) return null;
+  const preferred = profiles.find((p) => p.width === width && p.fps === fps);
+  if (preferred) return preferred;
+  const defaultProfile = profiles.find((p) => p.width === 640 && p.height === 360 && p.fps === 30);
+  return defaultProfile ?? profiles[0] ?? null;
 }
 
 /**
@@ -837,6 +910,27 @@ export interface HomeProps {
   onCheckUpdate?: () => void;
   /** true enquanto a verificação manual está em voo. */
   checkingUpdate?: boolean;
+  /** Forma de conexão ("central" = servidor, como hoje; default central). */
+  connMode?: ConnMode;
+  onConnMode?: (mode: ConnMode) => void;
+  /** Nome da sala P2P ao criar como host (vazio = default do backend). */
+  p2pRoomName?: string;
+  onP2pRoomName?: (value: string) => void;
+  p2pAddresses?: {ip:string;interface:string;loopback:boolean}[];
+  p2pBindIp?: string;
+  onP2pBindIp?: (value:string) => void;
+  /** Endereço manual do host P2P (`IP:porta`, caminho garantido via ZeroTier). */
+  p2pInvite?: string;
+  onP2pInvite?: (value: string) => void;
+  p2pIpAvailable?: boolean;
+  p2pEndpoint?: string;
+  onP2pEndpoint?: (value: string) => void;
+  p2pShortCode?: string;
+  onP2pShortCode?: (value: string) => void;
+  onP2pJoinIp?: () => void;
+  p2pAddressError?: string | null;
+  onP2pCreate?: () => void;
+  onP2pJoinAddr?: () => void;
 }
 
 export function HomeScreen(props: HomeProps) {
@@ -845,8 +939,15 @@ export function HomeScreen(props: HomeProps) {
     nickname = "", onNickname,
     password, onPassword, code, onCode, busy, error, onCreate, onJoin,
     mock = false, onCheckUpdate, checkingUpdate = false,
+    connMode = "central", onConnMode,
+    p2pRoomName = "", onP2pRoomName,
+    p2pInvite = "", onP2pInvite, p2pAddressError,
+    p2pIpAvailable = false, p2pEndpoint = "", onP2pEndpoint, p2pShortCode = "", onP2pShortCode, onP2pJoinIp,
+    p2pAddresses = [], p2pBindIp = "", onP2pBindIp,
+    onP2pCreate, onP2pJoinAddr,
   } = props;
   const { toast } = useToast();
+  const isP2p = connMode === "p2p-direct";
   return (
     <div className="app" data-state="lobby" data-hook="room-shell">
       <header className="topbar">
@@ -885,32 +986,65 @@ export function HomeScreen(props: HomeProps) {
               <h2>Crie ou entre em uma Sala</h2>
               <p>Salas com código + senha. O compartilhamento só aparece dentro da sala.</p>
 
-              <section className="lobby-pane lobby-name" aria-label="Servidor">
-                <label className="field" htmlFor="server">
-                  <span>Servidor</span>
-                  <input
-                    className="input"
-                    id="server"
-                    type="text"
-                    value={server}
-                    onChange={(event) => onServer?.(event.target.value)}
-                    placeholder={defaultServer || "https://together.jouymaker.com"}
-                    autoComplete="off"
-                    spellCheck={false}
-                    disabled={busy}
-                  />
-                </label>
-                {defaultServer && server.trim() !== defaultServer ? (
-                  <button
-                    type="button"
-                    className="btn ghost small"
-                    onClick={() => onServer?.(defaultServer)}
-                    disabled={busy}
-                  >
-                    Resetar URL
-                  </button>
+              <section className="lobby-pane lobby-name" aria-label="Forma de conexão">
+                <span className="field"><span>Como conectar</span></span>
+                <div role="radiogroup" aria-label="Forma de conexão" style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="radio"
+                      name="connMode"
+                      value="central"
+                      checked={!isP2p}
+                      onChange={() => onConnMode?.("central")}
+                      disabled={busy}
+                    />
+                    Central (padrão)
+                  </label>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="radio"
+                      name="connMode"
+                      value="p2p-direct"
+                      checked={isP2p}
+                      onChange={() => onConnMode?.("p2p-direct")}
+                      disabled={busy}
+                    />
+                    P2P direto
+                  </label>
+                </div>
+                {isP2p ? (
+                  <p className="hint">Convites seguros entre pessoas na mesma VPN. Não encaminhe portas do roteador.</p>
                 ) : null}
               </section>
+
+              {!isP2p ? (
+                <section className="lobby-pane lobby-name" aria-label="Servidor">
+                  <label className="field" htmlFor="server">
+                    <span>Servidor</span>
+                    <input
+                      className="input"
+                      id="server"
+                      type="text"
+                      value={server}
+                      onChange={(event) => onServer?.(event.target.value)}
+                      placeholder={defaultServer || "https://together.jouymaker.com"}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={busy}
+                    />
+                  </label>
+                  {defaultServer && server.trim() !== defaultServer ? (
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      onClick={() => onServer?.(defaultServer)}
+                      disabled={busy}
+                    >
+                      Resetar URL
+                    </button>
+                  ) : null}
+                </section>
+              ) : null}
 
               <section className="lobby-pane lobby-name" aria-label="Seu Nick (só pessoas na sala conseguem ver)">
                 <label className="field" htmlFor="nickname">
@@ -929,89 +1063,209 @@ export function HomeScreen(props: HomeProps) {
                 </label>
               </section>
 
-              <div className="lobby-cols">
-                <section className="lobby-pane" aria-label="Criar sala">
-                  <h3>Criar sala</h3>
-                  <p className="pane-desc">Defina a senha e receba o código para convidar.</p>
-                  <label className="field" htmlFor="createPassword">
-                    <span>Senha da sala</span>
-                    <input
-                      className="input"
-                      id="createPassword"
-                      type="password"
-                      value={password}
-                      onChange={(event) => onPassword(event.target.value)}
-                      autoComplete="new-password"
-                      aria-label="Senha da sala para criar"
-                      maxLength={128}
-                      placeholder="Ex.: café-com-leite"
+              {!isP2p ? (
+                <div className="lobby-cols">
+                  <section className="lobby-pane" aria-label="Criar sala">
+                    <h3>Criar sala</h3>
+                    <p className="pane-desc">Defina a senha e receba o código para convidar.</p>
+                    <label className="field" htmlFor="createPassword">
+                      <span>Senha da sala</span>
+                      <input
+                        className="input"
+                        id="createPassword"
+                        type="password"
+                        value={password}
+                        onChange={(event) => onPassword(event.target.value)}
+                        autoComplete="new-password"
+                        aria-label="Senha da sala para criar"
+                        maxLength={128}
+                        placeholder="Ex.: café-com-leite"
+                        disabled={busy}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") onCreate();
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn primary big"
+                      id="createBtn"
+                      onClick={onCreate}
                       disabled={busy}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") onCreate();
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="btn primary big"
-                    id="createBtn"
-                    onClick={onCreate}
-                    disabled={busy}
-                  >
-                    {busy ? "Criando…" : "Criar sala"}
-                  </button>
-                </section>
-                <section className="lobby-pane" aria-label="Entrar na sala">
-                  <h3>Entrar</h3>
-                  <p className="pane-desc">Digite o código + senha para entrar.</p>
-                  <label className="field" htmlFor="joinCode">
-                    <span>Código (6 letras/números)</span>
-                    <input
-                      className="input code"
-                      id="joinCode"
-                      type="text"
-                      value={code}
-                      onChange={(event) => onCode(event.target.value.toUpperCase())}
-                      autoComplete="one-time-code"
-                      aria-label="Código da sala"
-                      maxLength={6}
-                      spellCheck={false}
-                      placeholder="Ex.: K7Q9XA"
+                    >
+                      {busy ? "Criando…" : "Criar sala"}
+                    </button>
+                  </section>
+                  <section className="lobby-pane" aria-label="Entrar na sala">
+                    <h3>Entrar</h3>
+                    <p className="pane-desc">Digite o código + senha para entrar.</p>
+                    <label className="field" htmlFor="joinCode">
+                      <span>Código (6 letras/números)</span>
+                      <input
+                        className="input code"
+                        id="joinCode"
+                        type="text"
+                        value={code}
+                        onChange={(event) => onCode(event.target.value.toUpperCase())}
+                        autoComplete="one-time-code"
+                        aria-label="Código da sala"
+                        maxLength={6}
+                        spellCheck={false}
+                        placeholder="Ex.: K7Q9XA"
+                        disabled={busy}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") onJoin();
+                        }}
+                      />
+                    </label>
+                    <label className="field" htmlFor="joinPassword">
+                      <span>Senha da sala</span>
+                      <input
+                        className="input"
+                        id="joinPassword"
+                        type="password"
+                        value={password}
+                        onChange={(event) => onPassword(event.target.value)}
+                        autoComplete="current-password"
+                        aria-label="Senha da sala para entrar"
+                        maxLength={128}
+                        placeholder="Senha combinada"
+                        disabled={busy}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") onJoin();
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn primary big"
+                      id="joinBtn"
+                      onClick={onJoin}
                       disabled={busy}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") onJoin();
-                      }}
-                    />
-                  </label>
-                  <label className="field" htmlFor="joinPassword">
-                    <span>Senha da sala</span>
-                    <input
-                      className="input"
-                      id="joinPassword"
-                      type="password"
-                      value={password}
-                      onChange={(event) => onPassword(event.target.value)}
-                      autoComplete="current-password"
-                      aria-label="Senha da sala para entrar"
-                      maxLength={128}
-                      placeholder="Senha combinada"
+                    >
+                      {busy ? "Entrando…" : "Entrar"}
+                    </button>
+                  </section>
+                </div>
+              ) : (
+                <div className="lobby-cols">
+                  <section className="lobby-pane" aria-label="Criar sala P2P">
+                    <h3>Criar sala P2P (você será o host)</h3>
+                    <p className="pane-desc">Sua máquina organiza a sala no IP escolhido. O vídeo vai direto de quem transmite para quem assiste.</p>
+                    <label className="field" htmlFor="p2pBindIp"><span>Adaptador IPv4 de VPN</span>
+                      <select className="input" id="p2pBindIp" value={p2pBindIp} onChange={e => onP2pBindIp?.(e.target.value)} disabled={busy}>
+                        <option value="">Selecione o adaptador</option>
+                        {p2pAddresses.map(a => <option key={a.ip} value={a.ip}>{a.interface} · {a.ip}</option>)}
+                      </select>
+                    </label>
+                    {p2pAddressError ? <p className="empty" role="status">{p2pAddressError}</p> : null}
+                    <label className="field" htmlFor="p2pRoomName">
+                      <span>Nome da sala</span>
+                      <input
+                        className="input"
+                        id="p2pRoomName"
+                        type="text"
+                        value={p2pRoomName}
+                        onChange={(event) => onP2pRoomName?.(event.target.value)}
+                        maxLength={48}
+                        placeholder="Ex.: filme-de-sexta"
+                        autoComplete="off"
+                        disabled={busy}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") onP2pCreate?.();
+                        }}
+                      />
+                    </label>
+                    <label className="field" htmlFor="p2pCreatePassword">
+                      <span>Senha da sala</span>
+                      <input
+                        className="input"
+                        id="p2pCreatePassword"
+                        type="password"
+                        value={password}
+                        onChange={(event) => onPassword(event.target.value)}
+                        autoComplete="new-password"
+                        aria-label="Senha da sala P2P para criar"
+                        maxLength={128}
+                        placeholder="Ex.: café-com-leite"
+                        disabled={busy}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") onP2pCreate?.();
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn primary big"
+                      id="p2pCreateBtn"
+                      onClick={() => onP2pCreate?.()}
                       disabled={busy}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") onJoin();
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="btn primary big"
-                    id="joinBtn"
-                    onClick={onJoin}
-                    disabled={busy}
-                  >
-                    {busy ? "Entrando…" : "Entrar"}
-                  </button>
-                </section>
-              </div>
+                    >
+                      {busy ? "Criando…" : "Criar sala P2P"}
+                    </button>
+                  </section>
+                  <section className="lobby-pane" aria-label="Entrar com convite">
+                    <h3>Entrar com convite</h3>
+                    <p className="pane-desc">Cole o convite recebido do host. A senha é informada separadamente.</p>
+                    <label className="field" htmlFor="p2pInvite">
+                      <span>Convite seguro</span>
+                      <input
+                        className="input code"
+                        id="p2pInvite"
+                        type="text"
+                        value={p2pInvite}
+                        onChange={(event) => onP2pInvite?.(event.target.value)}
+                        autoComplete="off"
+                        aria-label="Convite seguro P2P"
+                        spellCheck={false}
+                        placeholder="Cole o convite completo"
+                        disabled={busy}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") onP2pJoinAddr?.();
+                        }}
+                      />
+                    </label>
+                    <label className="field" htmlFor="p2pJoinPassword">
+                      <span>Senha da sala</span>
+                      <input
+                        className="input"
+                        id="p2pJoinPassword"
+                        type="password"
+                        value={password}
+                        onChange={(event) => onPassword(event.target.value)}
+                        autoComplete="current-password"
+                        aria-label="Senha da sala P2P para entrar"
+                        maxLength={128}
+                        placeholder="Senha combinada"
+                        disabled={busy}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") onP2pJoinAddr?.();
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn primary big"
+                      id="p2pJoinBtn"
+                      onClick={() => onP2pJoinAddr?.()}
+                      disabled={busy}
+                    >
+                      {busy ? "Entrando…" : "Entrar com convite"}
+                    </button>
+                  </section>
+                </div>
+              )}
+              {isP2p && p2pIpAvailable === true && !mock ? <section className="lobby-pane" aria-label="Entrar por IP">
+                <h3>Entrar por IP</h3>
+                <p className="pane-desc">Peça o IPv4, a senha e o código curto diretamente ao criador da sala. Não há busca de salas.</p>
+                <label className="field" htmlFor="p2pEndpoint"><span>IPv4 (porta opcional)</span><input className="input" id="p2pEndpoint" value={p2pEndpoint} onChange={e => onP2pEndpoint?.(e.target.value)} placeholder="192.168.1.20:4567" autoComplete="off" spellCheck={false} disabled={busy} /></label>
+                <label className="field" htmlFor="p2pIpCode"><span>Código de verificação (12 caracteres)</span><input className="input code" id="p2pIpCode" value={p2pShortCode} onChange={e => onP2pShortCode?.(e.target.value)} placeholder="XXXX-XXXX-XXXX" autoComplete="off" spellCheck={false} disabled={busy} /></label>
+                <label className="field" htmlFor="p2pIpPassword"><span>Senha da sala</span><input className="input" id="p2pIpPassword" type="password" value={password} onChange={e => onPassword(e.target.value)} autoComplete="off" maxLength={128} disabled={busy} /></label>
+                <button type="button" className="btn primary big" onClick={() => onP2pJoinIp?.()} disabled={busy}>{busy ? "Entrando…" : "Entrar por IP"}</button>
+              </section> : null}
+              {isP2p ? (
+                <p className="hint" role="note">Use apenas uma VPN de confiança, sem encaminhar portas. O convite verifica a identidade da sala e não inclui a senha.</p>
+              ) : null}
               {error ? (
                 <p className="lobby-error" id="lobbyError" role="alert">{error}</p>
               ) : null}
@@ -1060,6 +1314,18 @@ export interface RoomProps {
   sourcesDenied?: boolean;
   /** Capacidades desta build (desabilita com motivo). */
   caps: CapabilitySet | null;
+  videoCaps?: VideoCodecCapabilities | null;
+  gamepad?: {
+    capability: { supported: boolean; reason?: string | null };
+    pending: boolean;
+    watchers: PlayTogetherWatcher[];
+    onOpen: () => Promise<void>;
+    onGrant: (snapshotId: string) => Promise<void>;
+    onRevoke: (snapshotId: string) => Promise<void>;
+    onGrantAll: (snapshotIds: string[]) => Promise<{ snapshot_id: string; error: string | null }[]>;
+    onRefresh: () => Promise<void>;
+  };
+  directRoom?: boolean;
   onListSources: () => void;
   /** Thumbs PNG (data URL) por "kind:id", cache lazy do App. Ausente = gradiente. */
   previews?: Record<string, string>;
@@ -1076,7 +1342,7 @@ export interface RoomProps {
   linkStats: LinkStats[] | null;
   onRefresh: () => void;
   onLeave: () => void;
-  onShare: () => void;
+  onShare: (codec?: "pyrowave", codecProfile?: { width: number; height: number; fps: number }) => void;
   /** Tela + webcam num feed só (PiP). Ausente = builds antigas sem combo. */
   onShareCombo?: (screen: string, cameraId: string) => void;
   onStopShare: () => void;
@@ -1087,6 +1353,16 @@ export interface RoomProps {
   onToggleAudioExclude?: (id: string) => void;
   /** Selo visual discreto do modo navegador (mock, sem Tauri). Só visual. */
   mock?: boolean;
+  /** Conexão P2P direta (fase 1): host mostra onde anuncia, guest mostra selo. */
+  p2p?: {
+    role: "host" | "guest";
+    addrs?: string[];
+    port?: number;
+    wsUrls?: string[];
+    invite?: string;
+    bindIp?: string;
+    shortCode?: string | null;
+  } | null;
 }
 
 /** Identidade é o id opaco. Apelido nunca decide — dois Zés são pessoas distintas. */
@@ -1228,12 +1504,12 @@ function Tile(props: TileProps) {
 export function RoomScreen(props: RoomProps) {
   const {
     roomCode, nickname, snapshot, roster, selfId, selfNickname, watching,
-    source, onSource, sources, sourcesError, sourcesDenied = false, caps, onListSources,
+    source, onSource, sources, sourcesError, sourcesDenied = false, caps, videoCaps = null, directRoom = false, onListSources, gamepad,
     previews, onPreviewsVisible,
     busy, error, lastSignal, lastMedia, quality, linkStats,
     onRefresh, onLeave, onShare, onShareCombo, onStopShare, onWatch, onUnwatch,
     audioApps = [], audioExcluded = [], onToggleAudioExclude,
-    mock = false,
+    mock = false, p2p = null,
   } = props;
   const watchingSet = new Set(watching);
   const shareState = snapshot?.share.state ?? null;
@@ -1262,6 +1538,12 @@ export function RoomScreen(props: RoomProps) {
   const [shareTab, setShareTab] = useState<"screens" | "apps" | "cameras">("screens");
   // Webcam PiP sobre a tela: id da câmera ("" = só a tela). Limpo ao fechar.
   const [comboCam, setComboCam] = useState("");
+  const [pyrowaveSelected, setPyrowaveSelected] = useState(false);
+  const [pyroWidth, setPyroWidth] = useState<number | undefined>();
+  const [pyroFps, setPyroFps] = useState<number | undefined>();
+  const pyroProfiles = videoCaps?.pyrowave_profiles;
+  const selectedPyroProfile = choosePyrowaveProfile(pyroProfiles, pyroWidth, pyroFps);
+  const pyroV2Available = Array.isArray(pyroProfiles) && pyroProfiles.length > 0;
   // Preview ao vivo: token opaco do backend + último erro (o thumb segue).
   const [previewToken, setPreviewToken] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -1308,6 +1590,7 @@ export function RoomScreen(props: RoomProps) {
   const closeShare = (): void => {
     setShareOpen(false);
     setComboCam("");
+    setPyrowaveSelected(false);
   };
 
   const handleShareMain = (): void => {
@@ -1337,6 +1620,17 @@ export function RoomScreen(props: RoomProps) {
     } catch {
       say(`Código da sala: ${roomCode}`);
     }
+  };
+
+  const p2pPort = p2p?.port ?? 0;
+  const p2pAddrs = p2p?.addrs ?? [];
+  const copyP2pAddr = (): void => {
+    const first = p2p?.invite ?? "";
+    if (!first) { say("Convite seguro indisponível nesta versão do app."); return; }
+    if (!navigator.clipboard?.writeText) { say("Não foi possível copiar o convite neste navegador."); return; }
+    void navigator.clipboard.writeText(first)
+      .then(() => say("Convite seguro copiado. Envie a senha separadamente."))
+      .catch(() => say("Não foi possível copiar o convite."));
   };
 
   const toggleMuteId = (id: string, name: string): void => {
@@ -1426,6 +1720,28 @@ export function RoomScreen(props: RoomProps) {
               Copiar
             </button>
           ) : null}
+          {!mock && p2p?.role === "host" && !!p2p.invite ? (
+            <button
+              type="button"
+              className="btn ghost small invite-copy-top"
+              onClick={copyP2pAddr}
+              title="Copia apenas o convite seguro; envie a senha por outro canal"
+              aria-label="Copiar convite seguro da sala"
+            >
+              Copiar convite
+            </button>
+          ) : null}
+          {!mock && p2p?.role === "host" && p2p.shortCode ? (
+            <div className="p2p-share-code" role="group" aria-label="Dados para entrar por IP">
+              <span>IP {p2p.bindIp} · porta {p2p.port}</span>
+              <button type="button" className="btn ghost small" onClick={() => void navigator.clipboard?.writeText(`${p2p.bindIp}:${p2p.port}`)}>Copiar endereço</button>
+              <strong>{p2p.shortCode}</strong>
+              <span className="hint">Compartilhe o código apenas com quem você convidou; envie a senha separadamente.</span>
+            </div>
+          ) : null}
+          {!mock && directRoom && sharing && gamepad ? (
+            <PlayTogether {...gamepad} />
+          ) : null}
           {mock ? (
             <span
               className="mock-tag"
@@ -1442,6 +1758,24 @@ export function RoomScreen(props: RoomProps) {
               }}
             >
               MODO NAVEGADOR (mock)
+            </span>
+          ) : null}
+          {p2p ? (
+            <span
+              className="mock-tag"
+              data-testid="p2p-tag"
+              title="Conexão direta, sem servidor central"
+              style={{
+                fontSize: 11,
+                opacity: 0.9,
+                border: "1px solid currentColor",
+                borderRadius: 999,
+                padding: "1px 8px",
+                marginLeft: 8,
+                whiteSpace: "nowrap",
+              }}
+            >
+              P2P direto
             </span>
           ) : null}
         </div>
@@ -1491,6 +1825,22 @@ export function RoomScreen(props: RoomProps) {
 
           {error ? (
             <p className="lobby-error" role="alert">{error}</p>
+          ) : null}
+
+          {p2p ? (
+            <section className="card" aria-label="Conexão P2P" data-testid="p2p-banner">
+              {p2p.role === "host" ? (
+                <>
+                  <div className="card-head">
+                    <h2>Convide pessoas para a sala</h2>
+                  </div>
+                  <p className="card-note">Endereço do host: <code>{p2p?.bindIp ?? p2pAddrs[0] ?? "—"}:{p2pPort || "porta pendente"}</code></p>
+                </>
+              ) : (
+                <p className="card-note"><strong>P2P direto</strong> — conectado direto ao host, sem servidor central.</p>
+              )}
+              <p className="hint" role="note">Compartilhe o convite diretamente com seus convidados e envie a senha por outro canal. Não encaminhe portas.</p>
+            </section>
           ) : null}
 
           <section className="stage" aria-label="Transmissões da sala">
@@ -2055,6 +2405,37 @@ export function RoomScreen(props: RoomProps) {
             silenciosa.
           </p>
           <QualityPanel {...quality} staging idPrefix="share-" />
+          <fieldset className="codec-choice" aria-describedby="codec-help">
+            <legend>Codec de vídeo</legend>
+            <label className="codec-option">
+              <input type="radio" name="share-codec" checked={!pyrowaveSelected} onChange={() => setPyrowaveSelected(false)} />
+              <span><strong>H.264</strong><small>Compatível com o compartilhamento normal e os controles de qualidade.</small></span>
+            </label>
+            <label className={`codec-option${!mock && directRoom && videoCaps?.pyrowave === true && isPyrowaveSource(source) ? "" : " unavailable"}`}>
+              <input type="radio" name="share-codec" checked={pyrowaveSelected} disabled={mock || !directRoom || videoCaps?.pyrowave !== true || !isPyrowaveSource(source)} onChange={() => setPyrowaveSelected(true)} />
+              <span><strong>PyroWave <em>experimental</em></strong><small>{mock ? "Indisponível no modo navegador." : !directRoom ? "Disponível apenas em sala direta." : videoCaps?.pyrowave !== true ? "Esta build não informa suporte nativo a PyroWave." : !isPyrowaveSource(source) ? "Escolha uma tela, janela ou padrão de teste; webcam, arquivo e combinações não são aceitos." : source === "synthetic" ? "Padrão de teste, sem captura." : "Usa a tela ou janela selecionada."} {!pyroV2Available && videoCaps?.pyrowave === true ? "Perfil fixo 640×360, 30 fps alvo (não medido)." : ""} Sem áudio.</small></span>
+            </label>
+            {pyrowaveSelected && videoCaps?.pyrowave === true && pyroV2Available && isPyrowaveSource(source) ? (
+              <div className="pyro-profile">
+                <label>Resolução
+                  <select aria-label="Resolução PyroWave" value={`${selectedPyroProfile?.width}x${selectedPyroProfile?.height}`} onChange={(e) => {
+                    const [w, h] = e.target.value.split("x").map(Number);
+                    const next = pyroProfiles?.find((p) => p.width === w && p.height === h);
+                    setPyroWidth(w); setPyroFps(next?.fps);
+                  }}>
+                    {[...new Map(pyroProfiles!.map((p) => [`${p.width}x${p.height}`, p])).keys()].map((v) => <option key={v} value={v}>{v}</option>)}
+                  </select>
+                </label>
+                <label>Taxa de quadros
+                  <select aria-label="FPS PyroWave" value={selectedPyroProfile?.fps} onChange={(e) => setPyroFps(Number(e.target.value))}>
+                    {[...new Set(pyroProfiles!.filter((p) => p.width === selectedPyroProfile?.width && p.height === selectedPyroProfile?.height).map((p) => p.fps))].map((fps) => <option key={fps} value={fps}>{fps} fps</option>)}
+                  </select>
+                </label>
+                <p className="modal-note">Perfil definido antes de iniciar; não pode ser alterado durante a transmissão.</p>
+              </div>
+            ) : null}
+            <p id="codec-help" className="modal-note">A disponibilidade depende da capacidade informada pelo app nativo para esta sala e build.</p>
+          </fieldset>
           <div className="modal-foot">
             <button type="button" className="btn ghost" onClick={closeShare}>
               Cancelar
@@ -2065,10 +2446,20 @@ export function RoomScreen(props: RoomProps) {
               onClick={() => {
                 // A mesma câmera não abre duas vezes: o preview cai antes
                 // do share subir (ordem stop-first, como o set_quality).
+                if (pyrowaveSelected && !isPyrowaveSource(source)) {
+                  say("PyroWave aceita apenas uma tela, janela ou padrão de teste. Desmarque para usar H.264.");
+                  return;
+                }
+                if (pyrowaveSelected && (mock || !directRoom || videoCaps?.pyrowave !== true)) {
+                  say("PyroWave não está disponível nesta sala/build; nenhum compartilhamento foi iniciado.");
+                  return;
+                }
                 setShareOpen(false);
                 say("Iniciando compartilhamento…");
                 void stopPreviewForShare().then(() => {
-                  if (comboScreen && comboCam && onShareCombo) {
+                  if (pyrowaveSelected) {
+                    onShare("pyrowave", pyroV2Available ? selectedPyroProfile ?? undefined : undefined);
+                  } else if (comboScreen && comboCam && onShareCombo) {
                     onShareCombo(comboScreen, comboCam);
                   } else {
                     onShare();
@@ -2079,10 +2470,10 @@ export function RoomScreen(props: RoomProps) {
               title={
                 previewPending
                   ? "Aguardando o preview liberar a câmera…"
-                  : "Inicia o compartilhamento da fonte escolhida"
+                    : pyrowaveSelected ? "Inicia PyroWave para a fonte escolhida" : "Inicia o compartilhamento da fonte escolhida"
               }
             >
-              {busy ? "Iniciando…" : comboScreen && comboCam ? "Compartilhar tela + webcam" : "Compartilhar"}
+              {busy ? "Iniciando…" : pyrowaveSelected ? "Compartilhar com PyroWave" : comboScreen && comboCam ? "Compartilhar tela + webcam" : "Compartilhar"}
             </button>
           </div>
         </div>

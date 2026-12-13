@@ -386,6 +386,7 @@ dependencies = [
 name = "golive-platform-windows"
 version = "0.7.5"
 dependencies = [
+ "cc",
  "golive-platform",
  "nokhwa",
  "opus",

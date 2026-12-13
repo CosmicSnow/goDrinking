@@ -1,5 +1,9 @@
 # changelog
 
+## v0.7.22
+
+- Salas privadas por VPN, controles remotos e integração experimental PyroWave para desktop.
+
 ## v0.7.21
 
 - test: `e2e-webcam.py` usa o fluxo real (viewer só inicia após o código da sala) + settle de teardown entre modos; dois boots WebView simultâneos travavam o host pré-sala nesta máquina

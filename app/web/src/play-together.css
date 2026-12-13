@@ -1,0 +1,21 @@
+.play-together-trigger,.play-together-dialog button{font:inherit}
+.play-together-trigger{border:1px solid var(--line);border-radius:9px;background:var(--bg3);color:inherit;padding:8px 12px;cursor:pointer}
+.play-together-trigger:disabled{opacity:.55;cursor:not-allowed}
+.play-together-hint{font-size:12px;color:var(--dim);margin:6px 0}
+.play-together-backdrop{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:16px;background:#0009}
+.play-together-dialog{width:min(100%,440px);max-height:min(82vh,620px);overflow:auto;border:1px solid var(--line);border-radius:16px;background:var(--bg2);color:var(--fg);box-shadow:0 24px 80px #0008;padding:20px}
+.play-together-dialog header{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}
+.play-together-dialog h2{font-size:18px;margin:0}
+.play-together-dialog header p,.play-together-dialog footer p{font-size:12px;color:var(--dim);line-height:1.5;margin:6px 0 0}
+.play-together-close{border:0;background:transparent;color:inherit;font-size:24px;cursor:pointer}
+.play-together-list{list-style:none;margin:16px 0;padding:0}
+.play-together-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.play-together-list li>span{display:grid;gap:3px;min-width:0}
+.play-together-list small{font-size:11px;color:var(--dim)}
+.play-together-list button,.play-together-dialog footer button{border:1px solid var(--line);border-radius:8px;background:var(--bg3);color:inherit;padding:7px 10px;cursor:pointer;white-space:nowrap}
+.play-together-list button:disabled,.play-together-dialog footer button:disabled{opacity:.55;cursor:not-allowed}
+.play-together-empty{color:var(--dim);font-size:13px}
+.play-together-dialog footer{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--line);padding-top:12px}
+.play-together-dialog footer p{min-height:1.5em}
+.play-together-dialog :focus-visible,.play-together-trigger:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:480px){.play-together-dialog{padding:16px}.play-together-dialog footer{align-items:stretch;flex-direction:column}.play-together-dialog footer button{width:100%}}

@@ -36,6 +36,10 @@ use std::time::{Duration, Instant};
 const BRIDGE_TICK: Duration = Duration::from_millis(100);
 /// Latest-only channel depth: one in flight, one waiting.
 const CHANNEL_DEPTH: usize = 2;
+/// Consecutive failed CPU readbacks tolerated on the CPU-only path before
+/// the bridge stops terminally (roughly one second at 30fps): transient
+/// failures are skipped while the valid stream continues.
+const MAX_CONSECUTIVE_CPU_READBACK_SKIPS: u32 = 30;
 
 /// Handle to a running bridge. `stop()` is idempotent and bounded; `Drop`
 /// stops best-effort. `reconfigure()` restarts the OS stream at a new
@@ -55,6 +59,8 @@ pub struct BridgeHandle {
     /// Stage self-view tap: mirrors forwarded CPU frames to the local tile.
     /// Shared with pump threads; survives `reconfigure` (same handle).
     tap: FrameTap,
+    /// Preserve the explicit CPU-only output contract across profile restarts.
+    cpu_i420_only: bool,
 }
 
 /// Local self-view tap: mirrors forwarded CPU frames to zero or one
@@ -170,12 +176,13 @@ impl BridgeHandle {
                 }
             },
             || {
-                spawn_stream(
+                spawn_stream_mode(
                     self.info.clone(),
                     config,
                     self.core_tx.clone(),
                     Arc::clone(&self.live),
                     self.tap.clone(),
+                    self.cpu_i420_only,
                 )
             },
         )?;
@@ -235,15 +242,16 @@ fn profile_config(info: &SourceInfo, profile: &QualityProfile) -> CaptureConfig 
 /// start and reconfigure. Passes the backend's [`RestartOrder`] through so
 /// the handle stores it once (queried at the selection point in
 /// `open_stream`, never re-queried per switch).
-fn spawn_stream(
+fn spawn_stream_mode(
     info: SourceInfo,
     config: CaptureConfig,
     core_tx: mpsc::SyncSender<ExternalFrame>,
     live: Arc<Mutex<QualityProfile>>,
     tap: FrameTap,
+    cpu_i420_only: bool,
 ) -> Result<(std::thread::JoinHandle<()>, Arc<AtomicBool>, RestartOrder), PlatformError> {
     let stop = Arc::new(AtomicBool::new(false));
-    spawn_stream_with_stop(info, config, core_tx, live, tap, stop)
+    spawn_stream_with_stop_mode(info, config, core_tx, live, tap, stop, cpu_i420_only)
 }
 
 fn spawn_stream_with_stop(
@@ -254,12 +262,24 @@ fn spawn_stream_with_stop(
     tap: FrameTap,
     stop: Arc<AtomicBool>,
 ) -> Result<(std::thread::JoinHandle<()>, Arc<AtomicBool>, RestartOrder), PlatformError> {
+    spawn_stream_with_stop_mode(info, config, core_tx, live, tap, stop, false)
+}
+
+fn spawn_stream_with_stop_mode(
+    info: SourceInfo,
+    config: CaptureConfig,
+    core_tx: mpsc::SyncSender<ExternalFrame>,
+    live: Arc<Mutex<QualityProfile>>,
+    tap: FrameTap,
+    stop: Arc<AtomicBool>,
+    cpu_i420_only: bool,
+) -> Result<(std::thread::JoinHandle<()>, Arc<AtomicBool>, RestartOrder), PlatformError> {
     let (mut stream, order) = open_stream(&info, &config, Arc::clone(&stop))?;
     let stop_ = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("golive-screen-bridge".into())
         .spawn(move || {
-            pump_bridge(
+            pump_bridge_mode(
                 &mut stream,
                 &core_tx,
                 &stop_,
@@ -267,6 +287,7 @@ fn spawn_stream_with_stop(
                 Instant::now,
                 &tap,
                 &materialize_gpu,
+                cpu_i420_only,
             );
         })
         .map_err(|e| PlatformError::Internal(format!("thread da ponte: {e}")))?;
@@ -314,6 +335,7 @@ pub fn start_capture_with_cancel(
             order,
             combo_camera: None,
             tap,
+            cpu_i420_only: false,
         },
     ))
 }
@@ -348,6 +370,72 @@ pub fn start_capture_for_with_cancel(
     let config = profile_config(&info, &profile);
     let (rx, handle) = start_capture_with_cancel(&info, config, live, cancel)?;
     Ok((rx, handle, label))
+}
+
+/// Explicit CPU-I420 display/window source for the experimental PyroWave
+/// publisher. Call only from a later explicit user gesture. Unlike the normal
+/// capture entry point, retained GPU packets are materialized once and emitted
+/// only as `ExternalFrame::Cpu`; unavailable readback is a hard failure.
+///
+/// Future resolver wiring: use this instead of `start_capture_for_with_cancel`
+/// only for the PyroWave branch of `AppState::resolve_share_source`, passing
+/// the caller's already-selected display/window kind/id, profile, shared live
+/// profile, and cancellation token. The returned receiver and BridgeHandle
+/// retain the existing ownership/lifecycle contract.
+pub fn start_capture_cpu_i420_for_with_cancel(
+    kind: SourceKind,
+    id: &str,
+    profile: QualityProfile,
+    live: Arc<Mutex<QualityProfile>>,
+    cancel: Arc<AtomicBool>,
+) -> Result<(mpsc::Receiver<ExternalFrame>, BridgeHandle, String), PlatformError> {
+    if !matches!(kind, SourceKind::Display | SourceKind::Window) {
+        return Err(PlatformError::InvalidSource {
+            reason: "PyroWave CPU-I420 capture requires a display or window",
+        });
+    }
+    if !cpu_gpu_materialization_supported() {
+        return Err(PlatformError::UnsupportedPlatform {
+            reason: "CPU-I420 materialization is unavailable on this platform",
+        });
+    }
+    let info = selected_source_info(kind, id)?;
+    let label = match kind {
+        SourceKind::Display => format!("display:{id}"),
+        SourceKind::Window => format!("window:{id}"),
+        SourceKind::Camera => unreachable!("filtered above"),
+    };
+    let config = profile_config(&info, &profile);
+    let (core_tx, core_rx) = mpsc::sync_channel::<ExternalFrame>(CHANNEL_DEPTH);
+    let tap = FrameTap::default();
+    let (thread, stop, order) = spawn_stream_with_stop_mode(
+        info.clone(),
+        config,
+        core_tx.clone(),
+        Arc::clone(&live),
+        tap.clone(),
+        cancel,
+        true,
+    )?;
+    Ok((
+        core_rx,
+        BridgeHandle {
+            stop,
+            thread: Some(thread),
+            info,
+            core_tx,
+            live,
+            order,
+            combo_camera: None,
+            tap,
+            cpu_i420_only: true,
+        },
+        label,
+    ))
+}
+
+fn cpu_gpu_materialization_supported() -> bool {
+    cfg!(target_os = "macos")
 }
 
 fn selected_source_info(kind: SourceKind, id: &str) -> Result<SourceInfo, PlatformError> {
@@ -455,6 +543,7 @@ pub fn start_capture_combo_with_cancel(
             order: RestartOrder::StopFirst,
             combo_camera: Some(camera),
             tap,
+            cpu_i420_only: false,
         },
         label,
     ))
@@ -1346,11 +1435,28 @@ fn pump_bridge(
     core_tx: &mpsc::SyncSender<ExternalFrame>,
     stop: &AtomicBool,
     live: &Arc<Mutex<QualityProfile>>,
-    mut clock: impl FnMut() -> Instant,
+    clock: impl FnMut() -> Instant,
     tap: &FrameTap,
     materialize: &dyn Fn(&GpuPixelBuffer) -> Option<BgraFrame>,
 ) {
+    pump_bridge_mode(stream, core_tx, stop, live, clock, tap, materialize, false)
+}
+
+fn pump_bridge_mode(
+    stream: &mut FrameStream,
+    core_tx: &mpsc::SyncSender<ExternalFrame>,
+    stop: &AtomicBool,
+    live: &Arc<Mutex<QualityProfile>>,
+    mut clock: impl FnMut() -> Instant,
+    tap: &FrameTap,
+    materialize: &dyn Fn(&GpuPixelBuffer) -> Option<BgraFrame>,
+    cpu_i420_only: bool,
+) {
     let mut last_forwarded: Option<Instant> = None;
+    // Consecutive failed CPU readbacks on the CPU-only path: transient
+    // failures are skipped while the valid stream continues; a persistently
+    // failing readback is terminal (bounded — roughly one second at 30fps).
+    let mut readback_skips: u32 = 0;
     let mut trace = Trace::new(Stage::Capture);
     let mut input_trace = Trace::new(Stage::CaptureInput);
     loop {
@@ -1394,6 +1500,62 @@ fn pump_bridge(
                         started,
                     );
                     continue; // over profile fps: drop retained, no pixels
+                }
+                if cpu_i420_only {
+                    let Some(bgra) = materialize(&gpu) else {
+                        readback_skips += 1;
+                        trace.record(
+                            TraceSample {
+                                errors: 1,
+                                gpu_frames: 1,
+                                ..Default::default()
+                            },
+                            started,
+                        );
+                        // Transient readback failure: skip one frame while the
+                        // valid stream continues. Persistently failing
+                        // readback is a dead device: stop (bounded) so the
+                        // feed sees a closed channel instead of stranding.
+                        if readback_skips >= MAX_CONSECUTIVE_CPU_READBACK_SKIPS {
+                            break;
+                        }
+                        continue;
+                    };
+                    let (tw, th) = normalize_dims(bgra.w, bgra.h, target.0, target.1);
+                    let small = prepare_bgra(bgra, tw, th);
+                    let Ok(planar) = golive_platform::bgra_to_i420(&small) else {
+                        readback_skips += 1;
+                        trace.record(
+                            TraceSample {
+                                errors: 1,
+                                gpu_frames: 1,
+                                ..Default::default()
+                            },
+                            started,
+                        );
+                        if readback_skips >= MAX_CONSECUTIVE_CPU_READBACK_SKIPS {
+                            break;
+                        }
+                        continue;
+                    };
+                    readback_skips = 0;
+                    let frame = pack_i420(planar);
+                    last_forwarded = Some(advance_forwarded(last_forwarded, now, interval));
+                    tap.send(&frame);
+                    let sent = core_tx.try_send(ExternalFrame::Cpu(frame)).is_ok();
+                    trace.record(
+                        TraceSample {
+                            frames: sent as u64,
+                            dropped: (!sent) as u64,
+                            gpu_frames: 1,
+                            width: tw,
+                            height: th,
+                            target_fps: (1.0 / interval.as_secs_f64()).round() as u32,
+                            ..Default::default()
+                        },
+                        started,
+                    );
+                    continue;
                 }
                 last_forwarded = Some(advance_forwarded(last_forwarded, now, interval));
                 // Self-view tap from a retained packet: one readback when a
@@ -1992,6 +2154,166 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         worker.join().expect("composite exits on stop");
+    }
+
+    #[test]
+    fn cpu_i420_mode_materializes_gpu_once_and_publishes_only_cpu() {
+        let (mut stream, packet_tx, _stream_stop) = scripted_stream();
+        packet_tx.send(CapturePacket::Gpu(fake_gpu())).unwrap();
+        let (core_tx, core_rx) = mpsc::sync_channel::<ExternalFrame>(2);
+        let tap = FrameTap::default();
+        let tap_rx = tap.attach();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let live = Arc::new(Mutex::new(QualityProfile::medium()));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_count = Arc::clone(&reads);
+        let pixels = solid_bgra(64, 64, 40, 120, 220);
+        let worker = std::thread::spawn(move || {
+            pump_bridge_mode(
+                &mut stream,
+                &core_tx,
+                &worker_stop,
+                &live,
+                Instant::now,
+                &tap,
+                &|_| {
+                    read_count.fetch_add(1, Ordering::Relaxed);
+                    Some(pixels.clone())
+                },
+                true,
+            );
+        });
+        let frame = match core_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("CPU output")
+        {
+            ExternalFrame::Cpu(frame) => frame,
+            ExternalFrame::Gpu(_) => panic!("CPU-I420 mode must not publish retained GPU"),
+        };
+        assert_eq!((frame.w, frame.h), (64, 64));
+        let tapped = tap_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tap output");
+        assert_eq!(tapped.data, frame.data);
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "one materialization");
+        stop.store(true, Ordering::Release);
+        worker.join().expect("pump stops");
+        drop(packet_tx);
+    }
+
+    #[test]
+    fn cpu_i420_mode_skips_transient_readback_failure_then_publishes() {
+        // One failed readback is skipped while the valid stream continues:
+        // the next good frames still publish as CPU-only, with exactly one
+        // materialization attempt per forwarded packet.
+        let (mut stream, packet_tx, _stream_stop) = scripted_stream();
+        let (core_tx, core_rx) = mpsc::sync_channel::<ExternalFrame>(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let live = Arc::new(Mutex::new(QualityProfile::medium()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ = Arc::clone(&calls);
+        let pixels = solid_bgra(64, 64, 40, 120, 220);
+        let worker = std::thread::spawn(move || {
+            pump_bridge_mode(
+                &mut stream,
+                &core_tx,
+                &worker_stop,
+                &live,
+                Instant::now,
+                &FrameTap::default(),
+                &move |_| {
+                    let call = calls_.fetch_add(1, Ordering::Relaxed);
+                    if call == 0 {
+                        None
+                    } else {
+                        Some(pixels.clone())
+                    }
+                },
+                true,
+            );
+        });
+        // Paced past the fps gate so every scripted packet reaches the
+        // materializer (drops before it would not exercise the policy).
+        for _ in 0..3 {
+            packet_tx.send(CapturePacket::Gpu(fake_gpu())).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for _ in 0..2 {
+            match core_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("good frames still publish after one failed readback")
+            {
+                ExternalFrame::Cpu(frame) => assert_eq!((frame.w, frame.h), (64, 64)),
+                ExternalFrame::Gpu(_) => panic!("CPU-I420 mode must not publish retained GPU"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "one attempt per packet");
+        stop.store(true, Ordering::Release);
+        worker.join().expect("pump stops");
+        drop(packet_tx);
+    }
+
+    #[test]
+    fn cpu_i420_mode_stops_after_persistent_readback_failures() {
+        // A persistently failing readback is terminal (bounded): the bridge
+        // stops instead of spinning silently, so the downstream feed sees a
+        // closed channel. Thirty consecutive failures trip the bound.
+        let (mut stream, packet_tx, _stream_stop) = scripted_stream();
+        let (core_tx, core_rx) = mpsc::sync_channel::<ExternalFrame>(2);
+        let core_held = core_tx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let live = Arc::new(Mutex::new(QualityProfile::medium()));
+        let worker = std::thread::spawn(move || {
+            pump_bridge_mode(
+                &mut stream,
+                &core_tx,
+                &worker_stop,
+                &live,
+                Instant::now,
+                &FrameTap::default(),
+                &|_| None,
+                true,
+            );
+        });
+        for _ in 0..30 {
+            packet_tx.send(CapturePacket::Gpu(fake_gpu())).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        worker.join().expect("persistent failures stop the bridge");
+        // Nothing was ever published; once the test's own sender drops, the
+        // core side observes a closed channel (terminal, never silent).
+        assert!(matches!(core_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(core_held);
+        drop(packet_tx);
+    }
+
+    #[test]
+    fn cpu_i420_mode_stops_on_stream_close() {
+        // Dropped scripted sender reads as stream end: the bridge stops and
+        // the core side observes a closed channel (terminal, typed by the
+        // feed layer — never silent).
+        let (mut stream, packet_tx, _stream_stop) = scripted_stream();
+        drop(packet_tx);
+        let (core_tx, core_rx) = mpsc::sync_channel::<ExternalFrame>(2);
+        let stop = AtomicBool::new(false);
+        pump_bridge_mode(
+            &mut stream,
+            &core_tx,
+            &stop,
+            &Arc::new(Mutex::new(QualityProfile::medium())),
+            Instant::now,
+            &FrameTap::default(),
+            &materialize_gpu,
+            true,
+        );
+        drop(core_tx);
+        assert!(matches!(
+            core_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

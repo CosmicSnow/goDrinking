@@ -21,9 +21,12 @@
 //! - Capture GPU buffers cross as opaque platform handles (types-only
 //!   dependency — still zero OS bindings in this crate's own code).
 
+use crate::gamepad::rtc::{ChannelError as GamepadChannelError, HostChannels, ViewerChannels};
+use crate::owner::Fence;
+use crate::trace::{Sample as TraceSample, Stage, Trace};
 use golive_platform::{EncodedAudioPacket, GpuPixelBuffer};
-use crate::trace::{Trace, Stage, Sample as TraceSample};
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,31 +39,49 @@ use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile,
 };
 use openh264::formats::{YUVSlices, YUVSource};
-use std::borrow::Cow;
 use rtcp::packet::Packet as RtcpPacket;
 use rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use std::borrow::Cow;
 use tokio::sync::mpsc;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::media_engine::MIME_TYPE_OPUS;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::ice::mdns::MulticastDnsMode;
+use webrtc::ice::network_type::NetworkType;
+use webrtc::ice::udp_mux::{UDPMux, UDPMuxDefault, UDPMuxParams};
+use webrtc::ice::udp_network::UDPNetwork;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::api::media_engine::MIME_TYPE_OPUS;
-use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
-use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
-use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::ice_transport::ice_transport_state::RTCIceTransportState;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp::codecs::h264::H264Packet;
 use webrtc::rtp::packetizer::Depacketizer;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::sdp::description::{common::Attribute, session::SessionDescription};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_remote::TrackRemote;
 use webrtc_media::Sample;
+
+mod guarded_ice;
+use guarded_ice::SharedGuard;
+pub use guarded_ice::{GuardedUdp, MAX_AUTHORIZED_PORTS};
+
+/// Stage 1 experimental guarded PyroWave stream library (opt-in proto only,
+/// never wired to product paths). Hidden from docs until the owner lane
+/// promotes it; the backend shapes mirror the pending
+/// `golive_platform::pyrowave` contract.
+#[doc(hidden)]
+pub mod pyrowave_stream;
 
 // ---------------------------------------------------------------------------
 // Contract
@@ -130,26 +151,49 @@ pub struct QualityProfile {
 
 impl QualityProfile {
     pub fn low() -> Self {
-        Self { w: 854, h: 480, bitrate_kbps: 800, fps: 15 }
+        Self {
+            w: 854,
+            h: 480,
+            bitrate_kbps: 800,
+            fps: 15,
+        }
     }
 
     pub fn medium() -> Self {
-        Self { w: 1280, h: 720, bitrate_kbps: 2000, fps: 30 }
+        Self {
+            w: 1280,
+            h: 720,
+            bitrate_kbps: 2000,
+            fps: 30,
+        }
     }
 
     pub fn high() -> Self {
-        Self { w: 1920, h: 1080, bitrate_kbps: 10_000, fps: 60 }
+        Self {
+            w: 1920,
+            h: 1080,
+            bitrate_kbps: 10_000,
+            fps: 60,
+        }
     }
 
     pub fn custom(w: u32, h: u32, bitrate_kbps: u32, fps: u32) -> Result<Self, QualityError> {
-        let profile = Self { w, h, bitrate_kbps, fps };
+        let profile = Self {
+            w,
+            h,
+            bitrate_kbps,
+            fps,
+        };
         profile.validate()?;
         Ok(profile)
     }
 
     pub fn validate(&self) -> Result<(), QualityError> {
         if self.w < 2 || self.w > MAX_DIM || self.h < 2 || self.h > MAX_DIM {
-            return Err(QualityError::InvalidDimensions { w: self.w, h: self.h });
+            return Err(QualityError::InvalidDimensions {
+                w: self.w,
+                h: self.h,
+            });
         }
         if !(100..=20_000).contains(&self.bitrate_kbps) {
             return Err(QualityError::BitrateOutOfRange(self.bitrate_kbps));
@@ -295,7 +339,9 @@ pub enum MediaEvent {
     /// Local SDP text ready to become an offer/answer envelope.
     LocalSdp(String),
     /// Trickled local candidate (opaque string for the envelope).
-    IceCandidate { candidate: String },
+    IceCandidate {
+        candidate: String,
+    },
     /// Local gathering finished (send ice-complete).
     IceGatheringComplete,
     /// ICE reached Connected/Completed.
@@ -303,7 +349,10 @@ pub enum MediaEvent {
     /// ICE reached Failed (terminal). Disconnected/Closed stay Error.
     IceFailed,
     /// A decoded frame arrived with validation results.
-    VideoFrame { non_black: bool, motion: bool },
+    VideoFrame {
+        non_black: bool,
+        motion: bool,
+    },
     /// A keyframe (IDR) was decoded.
     Keyframe,
     /// Redacted telemetry snapshot.
@@ -369,6 +418,367 @@ impl CandidateCensus {
     }
 }
 
+/// Coarse IP scope reported for a selected ICE candidate. This deliberately
+/// reveals neither an address nor a port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IceIpScope {
+    LoopbackV4,
+    LoopbackV6,
+    PrivateV4,
+    UniqueLocalV6,
+    LinkLocalV4,
+    LinkLocalV6,
+    SharedAddressV4,
+    OtherV4,
+    OtherV6,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IceCandidateKind {
+    Host,
+    ServerReflexive,
+    PeerReflexive,
+    Relay,
+    Other,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IceCandidateRoute {
+    pub kind: IceCandidateKind,
+    pub ip_scope: IceIpScope,
+}
+
+/// Redacted view of the actual nominated ICE pair. This cannot identify an
+/// overlay brand, establish L2 reachability, or prove an authenticated private
+/// network. It is only a point-in-time coarse description of the selected
+/// candidate pair, not proof that traffic is currently flowing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedIceRoute {
+    pub local: IceCandidateRoute,
+    pub remote: IceCandidateRoute,
+}
+
+fn classify_ice_ip(ip: IpAddr) -> IceIpScope {
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            if ip.is_loopback() {
+                IceIpScope::LoopbackV4
+            } else if o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+            {
+                IceIpScope::PrivateV4
+            } else if o[0] == 169 && o[1] == 254 {
+                IceIpScope::LinkLocalV4
+            } else if o[0] == 100 && (64..=127).contains(&o[1]) {
+                IceIpScope::SharedAddressV4
+            } else {
+                IceIpScope::OtherV4
+            }
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_loopback() {
+                IceIpScope::LoopbackV6
+            } else if (ip.segments()[0] & 0xfe00) == 0xfc00 {
+                IceIpScope::UniqueLocalV6
+            } else if ip.is_unicast_link_local() {
+                IceIpScope::LinkLocalV6
+            } else {
+                IceIpScope::OtherV6
+            }
+        }
+    }
+}
+
+fn classify_candidate_display(candidate: &str) -> IceCandidateRoute {
+    // In pinned webrtc 0.14, RTCIceCandidatePair fields are private and its
+    // Display joins related-address immediately after address:port. Only a
+    // three-token host form has an unambiguous endpoint; non-hosts retain kind
+    // but deliberately have unknown scope.
+    let fields: Vec<_> = candidate.split_whitespace().collect();
+    let kind = match fields.get(1).copied() {
+        Some("host") => IceCandidateKind::Host,
+        Some("srflx") => IceCandidateKind::ServerReflexive,
+        Some("prflx") => IceCandidateKind::PeerReflexive,
+        Some("relay") => IceCandidateKind::Relay,
+        Some(_) => IceCandidateKind::Other,
+        None => IceCandidateKind::Unknown,
+    };
+    let ip_scope = if kind == IceCandidateKind::Host && fields.len() == 3 {
+        parse_display_endpoint(fields[2])
+            .map(classify_ice_ip)
+            .unwrap_or(IceIpScope::Unknown)
+    } else {
+        IceIpScope::Unknown
+    };
+    IceCandidateRoute { kind, ip_scope }
+}
+
+fn parse_display_endpoint(endpoint: &str) -> Option<IpAddr> {
+    let (address, port) = endpoint.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    address.parse().ok()
+}
+
+fn selected_ice_route_from_display(pair: &str) -> Option<SelectedIceRoute> {
+    let (local, remote) = pair.split_once(" <-> ")?;
+    let local = local.strip_prefix("(local) ")?;
+    let remote = remote.strip_prefix("(remote) ")?;
+    Some(SelectedIceRoute {
+        local: classify_candidate_display(local),
+        remote: classify_candidate_display(remote),
+    })
+}
+
+fn ice_transport_is_connected(state: RTCIceTransportState) -> bool {
+    matches!(
+        state,
+        RTCIceTransportState::Connected | RTCIceTransportState::Completed
+    )
+}
+
+async fn selected_ice_route(pc: &RTCPeerConnection) -> Option<SelectedIceRoute> {
+    let dtls = pc.dtls_transport();
+    let ice = dtls.ice_transport();
+    if !ice_transport_is_connected(ice.state()) {
+        return None;
+    }
+    let pair = ice.get_selected_candidate_pair().await?;
+    if !ice_transport_is_connected(ice.state()) {
+        return None;
+    }
+    selected_ice_route_from_display(&pair.to_string())
+}
+
+#[cfg(test)]
+mod selected_route_tests {
+    use super::*;
+    use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+    use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
+    use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
+    use webrtc::ice_transport::ice_protocol::RTCIceProtocol;
+
+    fn candidate(
+        address: &str,
+        port: u16,
+        typ: RTCIceCandidateType,
+        related_address: &str,
+    ) -> RTCIceCandidate {
+        RTCIceCandidate {
+            address: address.to_owned(),
+            port,
+            typ,
+            protocol: RTCIceProtocol::Udp,
+            related_address: related_address.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn classifies_redacted_ip_scopes() {
+        assert_eq!(
+            classify_ice_ip("127.0.0.1".parse().unwrap()),
+            IceIpScope::LoopbackV4
+        );
+        assert_eq!(
+            classify_ice_ip("10.1.2.3".parse().unwrap()),
+            IceIpScope::PrivateV4
+        );
+        assert_eq!(
+            classify_ice_ip("172.31.0.1".parse().unwrap()),
+            IceIpScope::PrivateV4
+        );
+        assert_eq!(
+            classify_ice_ip("192.168.1.1".parse().unwrap()),
+            IceIpScope::PrivateV4
+        );
+        assert_eq!(
+            classify_ice_ip("169.254.2.3".parse().unwrap()),
+            IceIpScope::LinkLocalV4
+        );
+        assert_eq!(
+            classify_ice_ip("100.64.0.1".parse().unwrap()),
+            IceIpScope::SharedAddressV4
+        );
+        assert_eq!(
+            classify_ice_ip("::1".parse().unwrap()),
+            IceIpScope::LoopbackV6
+        );
+        assert_eq!(
+            classify_ice_ip("fc00::1".parse().unwrap()),
+            IceIpScope::UniqueLocalV6
+        );
+        assert_eq!(
+            classify_ice_ip("fe80::1".parse().unwrap()),
+            IceIpScope::LinkLocalV6
+        );
+        for address in ["0.0.0.0", "224.0.0.1", "192.0.2.1"] {
+            assert_eq!(
+                classify_ice_ip(address.parse().unwrap()),
+                IceIpScope::OtherV4
+            );
+        }
+        for address in ["::", "ff02::1", "2001:db8::1", "::ffff:192.0.2.1"] {
+            assert_eq!(
+                classify_ice_ip(address.parse().unwrap()),
+                IceIpScope::OtherV6
+            );
+        }
+        assert!(!ice_transport_is_connected(RTCIceTransportState::New));
+        assert!(!ice_transport_is_connected(RTCIceTransportState::Checking));
+        assert!(!ice_transport_is_connected(
+            RTCIceTransportState::Disconnected
+        ));
+        assert!(!ice_transport_is_connected(RTCIceTransportState::Failed));
+        assert!(!ice_transport_is_connected(RTCIceTransportState::Closed));
+        assert!(ice_transport_is_connected(RTCIceTransportState::Connected));
+        assert!(ice_transport_is_connected(RTCIceTransportState::Completed));
+    }
+
+    #[test]
+    fn candidate_parse_discards_endpoint_details() {
+        let host_pair = RTCIceCandidatePair::new(
+            candidate("192.168.0.8", 5000, RTCIceCandidateType::Host, ""),
+            candidate("2001:db8::2", 6000, RTCIceCandidateType::Host, ""),
+        );
+        let display = host_pair.to_string();
+        let (local, remote) = display.split_once(" <-> ").unwrap();
+        assert_eq!(
+            classify_candidate_display(local.strip_prefix("(local) ").unwrap()),
+            IceCandidateRoute {
+                kind: IceCandidateKind::Host,
+                ip_scope: IceIpScope::PrivateV4,
+            }
+        );
+        assert_eq!(
+            classify_candidate_display(remote.strip_prefix("(remote) ").unwrap()),
+            IceCandidateRoute {
+                kind: IceCandidateKind::Host,
+                ip_scope: IceIpScope::OtherV6,
+            }
+        );
+        assert_eq!(
+            classify_candidate_display(
+                &candidate(
+                    "198.51.100.1",
+                    5000,
+                    RTCIceCandidateType::Srflx,
+                    "2001:db8::1"
+                )
+                .to_string()
+            ),
+            IceCandidateRoute {
+                kind: IceCandidateKind::ServerReflexive,
+                ip_scope: IceIpScope::Unknown,
+            }
+        );
+        assert_eq!(
+            classify_candidate_display("udp host 192.168.0.8:0"),
+            IceCandidateRoute {
+                kind: IceCandidateKind::Host,
+                ip_scope: IceIpScope::Unknown,
+            }
+        );
+        assert!(selected_ice_route_from_display("unselected").is_none());
+    }
+}
+
+#[cfg(test)]
+mod guarded_teardown_tests {
+    use super::*;
+
+    /// Deterministic cancellation after claim + mux construction: the task is
+    /// parked across an await with the setup armed, then aborted. Revocation
+    /// must be immediate (synchronous drop, no scheduling), while socket
+    /// release follows the detached bounded mux close — the worker exits and
+    /// drops its delegate, the fd frees so the same port rebinds. Only the
+    /// mux worker and the setup own the guard past arming: the route value,
+    /// the API (its setting engine holds a mux delegate), and the test's own
+    /// guard Arc are all dropped up front, since partially-moved struct
+    /// remains otherwise live to the test scope end and would retain the mux
+    /// past the assertions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setup_abort_revokes_now_and_releases_socket_eventually() {
+        let guard = Arc::new(GuardedUdp::bind_v4(Ipv4Addr::LOCALHOST, 0).expect("bind"));
+        guard.bind_peer_ip(Ipv4Addr::LOCALHOST).expect("adopt");
+        let port = guard.local_ipv4().expect("addr").port();
+        let route = IceRoutePolicy::guarded_udp4(Arc::clone(&guard)).expect("route");
+        let built = build_api(&route).expect("claim + mux");
+        let weak = Arc::downgrade(&guard);
+        let mux_weak = Arc::downgrade(&built.guarded.as_ref().expect("armed").mux);
+        drop(route);
+        let ApiBuild { api, guarded } = built;
+        drop(api);
+        drop(guard);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _setup = GuardedSetup::new(guarded);
+            let _ = started_tx.send(());
+            // Park across an await with the transport armed: the abort below
+            // lands deterministically inside the cancellation window.
+            let _ = gate_rx.await;
+        });
+        started_rx.await.expect("task parked after arming");
+        handle.abort();
+        let _ = handle.await;
+        // Immediate: synchronous revoke on drop, before any spawned close.
+        // The guard may already be fully released here (fast worker exit),
+        // which itself proves revoke ran — release strictly follows it.
+        assert!(
+            weak.upgrade().map(|g| g.is_closed()).unwrap_or(true),
+            "abort must revoke the guard synchronously"
+        );
+        drop(gate_tx);
+        // Eventual: the detached bounded mux close lets the worker exit and
+        // drop its delegate; the socket fd follows, so the port rebinds.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while weak.upgrade().is_some()
+            || std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "guarded socket never released after abort"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mux_weak.upgrade().is_none(), "mux worker must exit");
+    }
+
+    /// A duplicate claim fails before any transport exists for it, so the
+    /// first owner is never revoked by the failed attempt; dropping the
+    /// single owner still tears everything down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_claim_leaves_first_owner_unrevoked() {
+        let guard = Arc::new(GuardedUdp::bind_v4(Ipv4Addr::LOCALHOST, 0).expect("bind"));
+        guard.bind_peer_ip(Ipv4Addr::LOCALHOST).expect("adopt");
+        let route = IceRoutePolicy::guarded_udp4(Arc::clone(&guard)).expect("route");
+        let built = build_api(&route).expect("first claim wins");
+        let route2 = IceRoutePolicy::guarded_udp4(Arc::clone(&guard)).expect("route value");
+        let err = match build_api(&route2) {
+            Ok(_) => panic!("second attach of one guard must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("already attached"),
+            "clone-attach signal, got {err}"
+        );
+        assert!(
+            !guard.is_closed(),
+            "failed claim must not revoke first owner"
+        );
+        assert_eq!(guard.expected_ip(), Some(Ipv4Addr::LOCALHOST));
+        drop(built);
+        assert!(guard.is_closed(), "dropping the single owner revokes");
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaError {
     Codec(String),
@@ -394,6 +804,43 @@ impl std::fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
+fn ensure_gamepad_attachable(
+    route: &IceRoutePolicy,
+    stopped: bool,
+    negotiation_started: bool,
+    attach_started: bool,
+    fence: Option<Fence>,
+) -> Result<(), MediaError> {
+    if stopped {
+        return Err(MediaError::Closed);
+    }
+    if !matches!(route, IceRoutePolicy::GuardedUdp4 { .. }) {
+        return Err(MediaError::Transport(
+            "gamepad channels require the guarded H.264 route".into(),
+        ));
+    }
+    if negotiation_started {
+        return Err(MediaError::Transport(
+            "gamepad channels must attach before negotiation".into(),
+        ));
+    }
+    if attach_started {
+        return Err(MediaError::Transport(
+            "gamepad channels already attached or attachment attempted".into(),
+        ));
+    }
+    if fence.is_some_and(|f| f.share.is_none() || f.link.is_none()) {
+        return Err(MediaError::Transport(
+            "gamepad host attachment requires a verified share/watch fence".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_gamepad_channel_error(error: GamepadChannelError) -> MediaError {
+    MediaError::Transport(format!("gamepad channel attach: {error:?}"))
+}
+
 // ---------------------------------------------------------------------------
 // I420 frames + sources
 // ---------------------------------------------------------------------------
@@ -417,8 +864,13 @@ impl I420Frame {
     fn yuv_buffer(&self) -> YUVSlices<'_> {
         let pixels = self.w * self.h;
         YUVSlices::new(
-            (&self.data[..pixels], &self.data[pixels..pixels + pixels / 4], &self.data[pixels + pixels / 4..]),
-            (self.w, self.h), (self.w, self.w / 2, self.w / 2),
+            (
+                &self.data[..pixels],
+                &self.data[pixels..pixels + pixels / 4],
+                &self.data[pixels + pixels / 4..],
+            ),
+            (self.w, self.h),
+            (self.w, self.w / 2, self.w / 2),
         )
     }
 }
@@ -465,13 +917,22 @@ fn scale_frame(src: &I420Frame, w: usize, h: usize) -> Cow<'_, I420Frame> {
     if src.w == w && src.h == h {
         return Cow::Borrowed(src);
     }
-    let mut scaled = I420Frame { w, h, data: Vec::new() };
+    let mut scaled = I420Frame {
+        w,
+        h,
+        data: Vec::new(),
+    };
     scale_frame_reusing(src, w, h, &mut scaled);
     Cow::Owned(scaled)
 }
 
 /// The encode thread owns the scratch frame until synchronous encode returns.
-fn scale_frame_reusing<'a>(src: &'a I420Frame, w: usize, h: usize, scratch: &'a mut I420Frame) -> &'a I420Frame {
+fn scale_frame_reusing<'a>(
+    src: &'a I420Frame,
+    w: usize,
+    h: usize,
+    scratch: &'a mut I420Frame,
+) -> &'a I420Frame {
     if (src.w, src.h) == (w, h) {
         return src;
     }
@@ -513,7 +974,10 @@ pub(crate) fn annexb_nals(data: &[u8]) -> Vec<std::ops::Range<usize>> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && (data[i + 2] == 1 || (data[i + 2] == 0 && data[i + 3] == 1)) {
+        if data[i] == 0
+            && data[i + 1] == 0
+            && (data[i + 2] == 1 || (data[i + 2] == 0 && data[i + 3] == 1))
+        {
             let len = if data[i + 2] == 1 { 3 } else { 4 };
             starts.push((i, len));
             i += len;
@@ -590,10 +1054,24 @@ impl H264Encoder {
 
     /// Profile-driven constructor. `w`/`h` are the EFFECTIVE encode dims
     /// (already normalized even); frames must match exactly.
-    pub fn new_with_profile(profile: &QualityProfile, w: usize, h: usize) -> Result<Self, MediaError> {
-        profile.validate().map_err(|e| MediaError::Codec(format!("profile: {e}")))?;
-        if w < 2 || h < 2 || w > MAX_DIM as usize || h > MAX_DIM as usize || w % 2 != 0 || h % 2 != 0 {
-            return Err(MediaError::Codec(format!("backend dims must be even 2..={MAX_DIM}: {w}x{h}")));
+    pub fn new_with_profile(
+        profile: &QualityProfile,
+        w: usize,
+        h: usize,
+    ) -> Result<Self, MediaError> {
+        profile
+            .validate()
+            .map_err(|e| MediaError::Codec(format!("profile: {e}")))?;
+        if w < 2
+            || h < 2
+            || w > MAX_DIM as usize
+            || h > MAX_DIM as usize
+            || w % 2 != 0
+            || h % 2 != 0
+        {
+            return Err(MediaError::Codec(format!(
+                "backend dims must be even 2..={MAX_DIM}: {w}x{h}"
+            )));
         }
         let (w, h) = fit_openh264_dims(w, h);
         let config = EncoderConfig::new()
@@ -856,10 +1334,16 @@ pub fn fit_openh264_dims(w: usize, h: usize) -> (usize, usize) {
         return (2, 2);
     }
     let (long, short, portrait) = if w >= h { (w, h, false) } else { (h, w, true) };
-    let scale = (LONG as f64 / long as f64).min(SHORT as f64 / short as f64).min(1.0);
+    let scale = (LONG as f64 / long as f64)
+        .min(SHORT as f64 / short as f64)
+        .min(1.0);
     let long = ((long as f64 * scale) as usize).max(2) & !1;
     let short = ((short as f64 * scale) as usize).max(2) & !1;
-    if portrait { (short, long) } else { (long, short) }
+    if portrait {
+        (short, long)
+    } else {
+        (long, short)
+    }
 }
 
 /// Hardware encode box: Media Foundation inbox H.264 MFTs refuse widths past
@@ -875,10 +1359,16 @@ pub fn fit_hardware_dims(w: usize, h: usize) -> (usize, usize) {
         return (2, 2);
     }
     let (long, short, portrait) = if w >= h { (w, h, false) } else { (h, w, true) };
-    let scale = (LONG as f64 / long as f64).min(SHORT as f64 / short as f64).min(1.0);
+    let scale = (LONG as f64 / long as f64)
+        .min(SHORT as f64 / short as f64)
+        .min(1.0);
     let long = ((long as f64 * scale) as usize).max(2) & !1;
     let short = ((short as f64 * scale) as usize).max(2) & !1;
-    if portrait { (short, long) } else { (long, short) }
+    if portrait {
+        (short, long)
+    } else {
+        (long, short)
+    }
 }
 
 /// H.264 level tier by pixel count: HD and below is 3.1, above is 4.0.
@@ -917,7 +1407,11 @@ impl FrameSlot {
     fn wait_for_capacity(&self, stop: &AtomicBool) -> bool {
         let mut state = self.state.lock().expect("frame slot poisoned");
         while state.item.is_some() && !state.closed && !stop.load(Ordering::Acquire) {
-            state = self.capacity.wait_timeout(state, Duration::from_millis(50)).expect("frame slot poisoned").0;
+            state = self
+                .capacity
+                .wait_timeout(state, Duration::from_millis(50))
+                .expect("frame slot poisoned")
+                .0;
         }
         !state.closed && !stop.load(Ordering::Acquire)
     }
@@ -952,7 +1446,9 @@ impl FrameSlot {
                     None
                 }
             };
-            if let Some(item) = result { return item; }
+            if let Some(item) = result {
+                return item;
+            }
             self.notify.notified().await;
         }
     }
@@ -965,9 +1461,13 @@ impl FrameSlot {
 /// (deterministic: tests, movie preload); `new_auto()` probes for hardware
 /// with transparent software fallback, and is what the live viewer uses.
 pub enum H264Decoder {
-    Software { dec: Decoder },
+    Software {
+        dec: Decoder,
+    },
     Native(Box<dyn golive_platform::decode::VideoDecoder>),
-    RecoveringSoftware { parameter_sets: Vec<u8> },
+    RecoveringSoftware {
+        parameter_sets: Vec<u8>,
+    },
     #[cfg(target_os = "windows")]
     Hardware(crate::mfdec::MfDecoder),
 }
@@ -984,7 +1484,11 @@ pub struct DecodedStats {
 /// matching the existing software conversion. Planes are tightly packed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum PixelFormat { Rgba = 0, I420 = 1, Nv12 = 2 }
+pub enum PixelFormat {
+    Rgba = 0,
+    I420 = 1,
+    Nv12 = 2,
+}
 
 /// One decoded picture ready to present.
 /// Carried by value through the present callback (owned per frame; the shell
@@ -1008,10 +1512,15 @@ pub struct DecodedPicture {
 static THREAD_CPU_CLOCK: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
 
 /// Installs a clock measuring only the calling media worker, for opt-in traces.
-pub fn install_media_cpu_clock(clock: fn() -> Option<u64>) { let _ = THREAD_CPU_CLOCK.set(clock); }
-pub(crate) fn media_cpu_us() -> Option<u64> { THREAD_CPU_CLOCK.get().and_then(|clock| clock()) }
+pub fn install_media_cpu_clock(clock: fn() -> Option<u64>) {
+    let _ = THREAD_CPU_CLOCK.set(clock);
+}
+pub(crate) fn media_cpu_us() -> Option<u64> {
+    THREAD_CPU_CLOCK.get().and_then(|clock| clock())
+}
 
-static NATIVE_DECODER_FACTORY: std::sync::OnceLock<golive_platform::decode::DecoderFactory> = std::sync::OnceLock::new();
+static NATIVE_DECODER_FACTORY: std::sync::OnceLock<golive_platform::decode::DecoderFactory> =
+    std::sync::OnceLock::new();
 
 /// The app installs an OS backend before starting media. Core imports only
 /// the platform's pure contract. Creation happens on the serial codec worker.
@@ -1023,8 +1532,7 @@ impl H264Decoder {
     /// Software decoder, always. Deterministic everywhere (tests, movie
     /// preload, forced-fallback paths).
     pub fn new() -> Result<Self, MediaError> {
-        let dec =
-            Decoder::new().map_err(|e| MediaError::Codec(format!("decoder init: {e}")))?;
+        let dec = Decoder::new().map_err(|e| MediaError::Codec(format!("decoder init: {e}")))?;
         Ok(Self::Software { dec })
     }
 
@@ -1035,7 +1543,9 @@ impl H264Decoder {
     pub fn new_auto() -> Result<Self, MediaError> {
         if std::env::var_os("GOLIVE_DISABLE_HW").is_none() {
             if let Some(factory) = NATIVE_DECODER_FACTORY.get() {
-                if let Ok(decoder) = factory() { return Ok(Self::Native(decoder)); }
+                if let Ok(decoder) = factory() {
+                    return Ok(Self::Native(decoder));
+                }
             }
         }
         #[cfg(target_os = "windows")]
@@ -1066,24 +1576,37 @@ impl H264Decoder {
         }
     }
 
-    fn waiting_for_keyframe(&self) -> bool { matches!(self, Self::RecoveringSoftware { .. }) }
+    fn waiting_for_keyframe(&self) -> bool {
+        matches!(self, Self::RecoveringSoftware { .. })
+    }
 
     pub fn decode(&mut self, annexb: &[u8]) -> Result<Option<DecodedPicture>, MediaError> {
         self.decode_for_present(annexb, false)
     }
 
-    pub fn decode_for_present(&mut self, annexb: &[u8], compact: bool) -> Result<Option<DecodedPicture>, MediaError> {
+    pub fn decode_for_present(
+        &mut self,
+        annexb: &[u8],
+        compact: bool,
+    ) -> Result<Option<DecodedPicture>, MediaError> {
         self.decode_measured(annexb, compact, None)
     }
 
-    fn decode_measured(&mut self, annexb: &[u8], compact: bool, mut measurements: Option<&mut DecodeMeasurements>) -> Result<Option<DecodedPicture>, MediaError> {
+    fn decode_measured(
+        &mut self,
+        annexb: &[u8],
+        compact: bool,
+        mut measurements: Option<&mut DecodeMeasurements>,
+    ) -> Result<Option<DecodedPicture>, MediaError> {
         let is_keyframe = contains_idr(annexb);
         let started = measurements.as_ref().map(|_| Instant::now());
         match self {
             Self::RecoveringSoftware { parameter_sets } => {
                 // A fresh decoder has no reference pictures. Never feed it
                 // deltas from the failed hardware session or conceal garbage.
-                if !is_keyframe { return Ok(None); }
+                if !is_keyframe {
+                    return Ok(None);
+                }
                 let mut recovered = std::mem::take(parameter_sets);
                 recovered.extend_from_slice(annexb);
                 *self = Self::new()?;
@@ -1091,24 +1614,50 @@ impl H264Decoder {
             }
             Self::Native(hw) => {
                 let decoded = hw.decode(annexb);
-                if let Some(m) = measurements.as_deref_mut() { m.codec_us = elapsed_us(started); }
+                if let Some(m) = measurements.as_deref_mut() {
+                    m.codec_us = elapsed_us(started);
+                }
                 match decoded {
                     Ok(None) => Ok(None),
                     Ok(Some(pic)) => {
                         let started = measurements.as_ref().map(|_| Instant::now());
                         let (w, h) = (pic.width, pic.height);
-                        if w == 0 || h == 0 || w > 8192 || h > 8192 || w % 2 != 0 || h % 2 != 0 || pic.data.len() != w*h*3/2 {
+                        if w == 0
+                            || h == 0
+                            || w > 8192
+                            || h > 8192
+                            || w % 2 != 0
+                            || h % 2 != 0
+                            || pic.data.len() != w * h * 3 / 2
+                        {
                             let parameter_sets = hw.parameter_sets();
                             *self = Self::RecoveringSoftware { parameter_sets };
-                            eprintln!("golive: decode backend=openh264 recovery=invalid-native-output");
+                            eprintln!(
+                                "golive: decode backend=openh264 recovery=invalid-native-output"
+                            );
                             return self.decode_measured(annexb, compact, measurements);
                         }
-                        let sum: u64 = pic.data[..w*h].iter().map(|b| *b as u64).sum();
-                        let (data, format) = if compact { (pic.data, PixelFormat::Nv12) }
-                            else { (crate::mfdec::nv12_to_rgba(w,h,&pic.data).ok_or_else(|| MediaError::Codec("native pixel conversion".into()))?, PixelFormat::Rgba) };
-                        if let Some(m) = measurements { m.convert_us = elapsed_us(started); }
+                        let sum: u64 = pic.data[..w * h].iter().map(|b| *b as u64).sum();
+                        let (data, format) = if compact {
+                            (pic.data, PixelFormat::Nv12)
+                        } else {
+                            (
+                                crate::mfdec::nv12_to_rgba(w, h, &pic.data).ok_or_else(|| {
+                                    MediaError::Codec("native pixel conversion".into())
+                                })?,
+                                PixelFormat::Rgba,
+                            )
+                        };
+                        if let Some(m) = measurements {
+                            m.convert_us = elapsed_us(started);
+                        }
                         Ok(Some(DecodedPicture {
-                            stats: DecodedStats { w, h, luma_mean: sum as f64 / (w*h) as f64, is_keyframe },
+                            stats: DecodedStats {
+                                w,
+                                h,
+                                luma_mean: sum as f64 / (w * h) as f64,
+                                is_keyframe,
+                            },
                             frame: PresentedFrame { w, h, data, format },
                         }))
                     }
@@ -1121,16 +1670,27 @@ impl H264Decoder {
                 }
             }
             Self::Software { dec } => {
-                let decoded = dec.decode(annexb).map_err(|e| MediaError::Codec(format!("decode: {e}")))?;
-                if let Some(m) = measurements.as_deref_mut() { m.codec_us = elapsed_us(started); }
+                let decoded = dec
+                    .decode(annexb)
+                    .map_err(|e| MediaError::Codec(format!("decode: {e}")))?;
+                if let Some(m) = measurements.as_deref_mut() {
+                    m.codec_us = elapsed_us(started);
+                }
                 let Some(yuv) = decoded else { return Ok(None) };
                 let started = measurements.as_ref().map(|_| Instant::now());
                 let (w, h) = yuv.dimensions();
                 let strides = yuv.strides();
-                if w == 0 || h == 0 { return Ok(None); }
+                if w == 0 || h == 0 {
+                    return Ok(None);
+                }
                 // Ignore decoder row padding both in the pixels and the luma statistic.
-                let sum: u64 = yuv.y().chunks(strides.0).take(h)
-                    .flat_map(|row| row[..w].iter()).map(|b| *b as u64).sum();
+                let sum: u64 = yuv
+                    .y()
+                    .chunks(strides.0)
+                    .take(h)
+                    .flat_map(|row| row[..w].iter())
+                    .map(|b| *b as u64)
+                    .sum();
                 let (data, format) = if compact && w % 2 == 0 && h % 2 == 0 {
                     let mut data = Vec::with_capacity(w * h * 3 / 2);
                     for (plane, stride, width, height) in [
@@ -1138,7 +1698,9 @@ impl H264Decoder {
                         (yuv.u(), strides.1, w / 2, h / 2),
                         (yuv.v(), strides.2, w / 2, h / 2),
                     ] {
-                        for row in plane.chunks(stride).take(height) { data.extend_from_slice(&row[..width]); }
+                        for row in plane.chunks(stride).take(height) {
+                            data.extend_from_slice(&row[..width]);
+                        }
                     }
                     (data, PixelFormat::I420)
                 } else {
@@ -1146,16 +1708,25 @@ impl H264Decoder {
                     yuv.write_rgba8(&mut data);
                     (data, PixelFormat::Rgba)
                 };
-                if let Some(m) = measurements { m.convert_us = elapsed_us(started); }
+                if let Some(m) = measurements {
+                    m.convert_us = elapsed_us(started);
+                }
                 Ok(Some(DecodedPicture {
-                    stats: DecodedStats { w, h, luma_mean: sum as f64 / (w * h) as f64, is_keyframe },
+                    stats: DecodedStats {
+                        w,
+                        h,
+                        luma_mean: sum as f64 / (w * h) as f64,
+                        is_keyframe,
+                    },
                     frame: PresentedFrame { w, h, data, format },
                 }))
             }
             #[cfg(target_os = "windows")]
             Self::Hardware(hw) => {
                 let decoded = hw.decode_annexb(annexb);
-                if let Some(m) = measurements.as_deref_mut() { m.codec_us = elapsed_us(started); }
+                if let Some(m) = measurements.as_deref_mut() {
+                    m.codec_us = elapsed_us(started);
+                }
                 match decoded {
                     Ok(None) => Ok(None),
                     Ok(Some(pic)) => {
@@ -1165,28 +1736,46 @@ impl H264Decoder {
                         let (data, format) = if compact {
                             (pic.nv12, PixelFormat::Nv12)
                         } else {
-                            (crate::mfdec::nv12_to_rgba(w, h, &pic.nv12)
-                                .ok_or_else(|| MediaError::Codec("hw decode dims invalid".into()))?, PixelFormat::Rgba)
+                            (
+                                crate::mfdec::nv12_to_rgba(w, h, &pic.nv12).ok_or_else(|| {
+                                    MediaError::Codec("hw decode dims invalid".into())
+                                })?,
+                                PixelFormat::Rgba,
+                            )
                         };
-                        if let Some(m) = measurements { m.convert_us = elapsed_us(started); }
+                        if let Some(m) = measurements {
+                            m.convert_us = elapsed_us(started);
+                        }
                         Ok(Some(DecodedPicture {
-                            stats: DecodedStats { w, h, luma_mean: sum as f64 / (w * h) as f64, is_keyframe },
+                            stats: DecodedStats {
+                                w,
+                                h,
+                                luma_mean: sum as f64 / (w * h) as f64,
+                                is_keyframe,
+                            },
                             frame: PresentedFrame { w, h, data, format },
                         }))
                     }
                     Err(_) => {
-                        *self = Self::RecoveringSoftware { parameter_sets: Vec::new() };
+                        *self = Self::RecoveringSoftware {
+                            parameter_sets: Vec::new(),
+                        };
                         self.decode_measured(annexb, compact, measurements)
                     }
                 }
             }
         }
     }
-
 }
 
 #[derive(Default)]
-struct DecodeMeasurements { codec_us: u64, convert_us: u64, cpu_work_us: u64, cpu_samples: u64, request_keyframe: bool }
+struct DecodeMeasurements {
+    codec_us: u64,
+    convert_us: u64,
+    cpu_work_us: u64,
+    cpu_samples: u64,
+    request_keyframe: bool,
+}
 fn elapsed_us(started: Option<Instant>) -> u64 {
     started.map(|s| s.elapsed().as_micros() as u64).unwrap_or(0)
 }
@@ -1208,7 +1797,10 @@ impl FrameValidator {
 
     /// Motion: mean shifted since the previous decoded frame.
     pub fn motion(&mut self, mean: f64) -> bool {
-        let moved = self.prev_mean.map(|p| (p - mean).abs() > 0.05).unwrap_or(false);
+        let moved = self
+            .prev_mean
+            .map(|p| (p - mean).abs() > 0.05)
+            .unwrap_or(false);
         self.prev_mean = Some(mean);
         moved
     }
@@ -1218,26 +1810,499 @@ impl FrameValidator {
 // PeerConnection factory (symmetric both ends)
 // ---------------------------------------------------------------------------
 
+/// Explicit ICE route selection. `Central` preserves the existing ICE-server
+/// behavior. `PrivateIpv4` is a legacy/test-only gathering policy (UDP4 host
+/// candidates for one exact IP) with NO socket-level guard — compiled out of
+/// production builds and retained solely for core unit tests, never for app
+/// integration; new code must use `GuardedUdp4`. `GuardedUdp4` is the guarded
+/// private route: one exact IP plus the caller-owned [`GuardedUdp`] that
+/// actually opens (and refuses) sockets. A `GuardedUdp4` value is single-PC:
+/// never clone it across peer connections — mint a fresh guard per PC/fork.
+#[derive(Clone)]
+pub enum IceRoutePolicy {
+    Central {
+        ice_servers: Option<Vec<String>>,
+    },
+    #[cfg(test)]
+    PrivateIpv4 {
+        local_ip: Ipv4Addr,
+    },
+    GuardedUdp4 {
+        local_ip: Ipv4Addr,
+        guard: Arc<GuardedUdp>,
+    },
+}
+
+impl std::fmt::Debug for IceRoutePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Central { ice_servers } => f
+                .debug_struct("Central")
+                .field("ice_servers", ice_servers)
+                .finish(),
+            #[cfg(test)]
+            Self::PrivateIpv4 { local_ip } => f
+                .debug_struct("PrivateIpv4")
+                .field("local_ip", local_ip)
+                .finish(),
+            // Redacted: adoption state only, never the peer.
+            Self::GuardedUdp4 { local_ip, guard } => f
+                .debug_struct("GuardedUdp4")
+                .field("local_ip", local_ip)
+                .field("adopted", &guard.expected_ip().is_some())
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for IceRoutePolicy {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Central { ice_servers: a }, Self::Central { ice_servers: b }) => a == b,
+            #[cfg(test)]
+            (Self::PrivateIpv4 { local_ip: a }, Self::PrivateIpv4 { local_ip: b }) => a == b,
+            (
+                Self::GuardedUdp4 {
+                    local_ip: a,
+                    guard: ga,
+                },
+                Self::GuardedUdp4 {
+                    local_ip: b,
+                    guard: gb,
+                },
+            ) => a == b && Arc::ptr_eq(ga, gb),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for IceRoutePolicy {}
+
+impl IceRoutePolicy {
+    pub fn central(ice_servers: Option<Vec<String>>) -> Self {
+        Self::Central { ice_servers }
+    }
+
+    /// Guarded private route from an adopted guard. The local IP is derived
+    /// from the guard's own bound socket — set up from an already-bound std
+    /// or Tokio UDP socket (the native interface author binds; see
+    /// [`GuardedUdp::from_std`]). The guard must already carry the
+    /// authenticated expected peer (trusted local setter, before remote ICE
+    /// can open any port); starting a PC with an unadopted guard fails
+    /// closed. The returned value serves exactly one peer connection: mint a
+    /// fresh guard per PC and per fork.
+    pub fn guarded_udp4(guard: Arc<GuardedUdp>) -> Result<Self, MediaError> {
+        let local_ip = guard.local_ipv4().map(|bound| *bound.ip()).ok_or_else(|| {
+            MediaError::Transport("guarded route needs a bound IPv4 socket".into())
+        })?;
+        Ok(Self::GuardedUdp4 { local_ip, guard })
+    }
+}
+
+/// Validate one trickled candidate for the private route. When `expected_peer`
+/// is known from authenticated room state, the candidate address must match it.
+pub fn validate_private_candidate(
+    candidate: &str,
+    expected_peer: Option<Ipv4Addr>,
+) -> Result<Ipv4Addr, &'static str> {
+    let fields: Vec<_> = candidate.split_ascii_whitespace().collect();
+    if candidate.len() > 512 || fields.len() < 8 || !fields[0].starts_with("candidate:") {
+        return Err("malformed or extended candidate");
+    }
+    let foundation = &fields[0]["candidate:".len()..];
+    if foundation.is_empty() || foundation.len() > 32 {
+        return Err("invalid foundation");
+    }
+    let component: u16 = fields[1].parse().map_err(|_| "invalid component")?;
+    if !(1..=2).contains(&component) {
+        return Err("invalid component");
+    }
+    if !fields[2].eq_ignore_ascii_case("udp") {
+        return Err("candidate is not UDP");
+    }
+    let priority: u32 = fields[3].parse().map_err(|_| "invalid priority")?;
+    if priority == 0 {
+        return Err("zero candidate priority");
+    }
+    let ip: Ipv4Addr = fields[4].parse().map_err(|_| "candidate is not IPv4")?;
+    if ip.is_unspecified() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+        return Err("candidate IP is not unicast");
+    }
+    if !fields[6].eq_ignore_ascii_case("typ") || !fields[7].eq_ignore_ascii_case("host") {
+        return Err("candidate is not host");
+    }
+    let port: u16 = fields[5].parse().map_err(|_| "invalid port")?;
+    if port == 0 {
+        return Err("zero candidate port");
+    }
+    if expected_peer.is_some_and(|expected| expected != ip) {
+        return Err("candidate IP does not match authenticated peer");
+    }
+    // RFC 8445 candidate extensions are key/value pairs. Accept only the
+    // extensions emitted by pinned webrtc-ice; reject unknown syntax rather
+    // than accidentally widening the accepted candidate grammar.
+    let mut tail = fields[8..].iter();
+    while let Some(key) = tail.next() {
+        let value = tail.next().ok_or("incomplete candidate extension")?;
+        match *key {
+            "generation" | "network-id" | "network-cost" => {
+                value
+                    .parse::<u32>()
+                    .map_err(|_| "invalid numeric extension")?;
+            }
+            "ufrag" if !value.is_empty() && value.len() <= 256 => {}
+            _ => return Err("unsupported candidate extension"),
+        }
+    }
+    Ok(ip)
+}
+
+/// True for inline ICE material: a real candidate (via the pinned spec
+/// helper) or a remote-candidates list, with the key normalized.
+fn is_inline_ice_attribute(attr: &Attribute) -> bool {
+    attr.is_ice_candidate() || attr.key.eq_ignore_ascii_case("remote-candidates")
+}
+
+/// Private descriptions are candidate-free: ICE candidates arrive over the
+/// authenticated trickle path and pass `validate_private_candidate`.
+/// The session and every media section are walked on the actually parsed
+/// description (attribute keys normalized per the pinned SDP spec), not
+/// merely scanned by line prefix — an inline candidate or remote-candidates
+/// list anywhere is rejected before ICE ever sees it. Unparsable input keeps
+/// the line-prefix backstop (the peer connection would reject it too), so
+/// nothing slips through uninspected. Never logs the SDP.
+pub fn validate_private_description(
+    sdp: &str,
+    _expected_peer: Option<Ipv4Addr>,
+) -> Result<(), &'static str> {
+    let mut cursor = std::io::Cursor::new(sdp.as_bytes());
+    if let Ok(parsed) = SessionDescription::unmarshal(&mut cursor) {
+        let inline = parsed
+            .attributes
+            .iter()
+            .chain(
+                parsed
+                    .media_descriptions
+                    .iter()
+                    .flat_map(|m| m.attributes.iter()),
+            )
+            .any(is_inline_ice_attribute);
+        if inline {
+            return Err("private SDP must be candidate-free");
+        }
+        return Ok(());
+    }
+    for line in sdp.lines() {
+        if line.starts_with("a=candidate:") || line.starts_with("a=remote-candidates:") {
+            return Err("private SDP must be candidate-free");
+        }
+    }
+    Ok(())
+}
+
+/// Retained guarded transport for one peer connection: the mux owns the
+/// socket path (single worker task), while the guard stays reachable for
+/// teardown and for late adoption of an inert template.
+struct GuardedNet {
+    guard: Arc<GuardedUdp>,
+    mux: Arc<UDPMuxDefault>,
+}
+
+impl GuardedNet {
+    /// Bounded teardown: the mux first so its worker exits cleanly, then
+    /// the guard so no socket path outlives the session. Idempotent. The
+    /// mux close itself is time-bounded so a wedged worker cannot park
+    /// teardown forever.
+    async fn shutdown(self) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.mux.close()).await;
+        let _ = self.guard.close().await;
+    }
+}
+
+impl Drop for GuardedNet {
+    /// Synchronous revoke first (fails closed even with no runtime), then a
+    /// detached bounded mux close that survives caller cancellation. The
+    /// spawned task holds the handles only until the bounded close finishes —
+    /// no self-retaining mux `Arc` beyond that — and teardown is idempotent,
+    /// so an explicit `shutdown` racing this drop is harmless.
+    fn drop(&mut self) {
+        self.guard.revoke();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mux = Arc::clone(&self.mux);
+            let guard = Arc::clone(&self.guard);
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), mux.close()).await;
+                let _ = guard.close().await;
+            });
+        }
+    }
+}
+
+/// Owns a guarded transport through session setup: explicit [`Self::adopt`]
+/// hands it to the finished session; any other exit — an early error after
+/// a successful claim (track/audio/thread setup included) or task
+/// cancellation — triggers teardown. The transport itself is
+/// cancellation-safe by [`GuardedNet`] `Drop` (synchronous revoke plus a
+/// detached bounded mux close), so this scope only has to drop it; the
+/// `ManuallyDrop` in [`Self::adopt`] is what suppresses that teardown on
+/// the success path.
+struct GuardedSetup(Option<GuardedNet>);
+
+impl GuardedSetup {
+    fn new(net: Option<GuardedNet>) -> Self {
+        Self(net)
+    }
+    /// Hand the transport to the completed session; no teardown.
+    fn adopt(self) -> Option<GuardedNet> {
+        let mut this = std::mem::ManuallyDrop::new(self);
+        this.0.take()
+    }
+}
+
+impl Drop for GuardedSetup {
+    fn drop(&mut self) {
+        // GuardedNet::drop revokes synchronously and spawns the detached
+        // bounded mux close; dropping in place is the whole teardown.
+        let _ = self.0.take();
+    }
+}
+
+/// Create the peer connection, tearing down a freshly built guarded transport
+/// when creation fails: `UDPMuxDefault::new` already spawned its worker task
+/// (which holds its own `Arc`), so dropping the handles would leak it. The
+/// transport is armed from [`build_api`] return (see [`GuardedNet`]), so a
+/// cancellation during the await below drops it through the same synchronous
+/// revoke + detached bounded close. Central routes have nothing to tear down.
+async fn new_guarded_pc(
+    api: &webrtc::api::API,
+    route: &IceRoutePolicy,
+    guarded: Option<GuardedNet>,
+) -> Result<(Arc<RTCPeerConnection>, Option<GuardedNet>), MediaError> {
+    match api.new_peer_connection(rtc_config(route)).await {
+        Ok(pc) => Ok((Arc::new(pc), guarded)),
+        Err(e) => {
+            // Fail fast without awaiting teardown: dropping revokes the guard
+            // synchronously and the mux close runs detached and bounded.
+            drop(guarded);
+            Err(MediaError::Transport(format!("pc: {e}")))
+        }
+    }
+}
+
+struct ApiBuild {
+    api: webrtc::api::API,
+    guarded: Option<GuardedNet>,
+}
+
+/// Expected authenticated peer for private routes: the adopted guard IP for
+/// the guarded variant (never the first unverified candidate); `None`
+/// (grammar only) for the legacy unguarded one.
+fn route_expected_peer(route: &IceRoutePolicy) -> Option<Ipv4Addr> {
+    match route {
+        IceRoutePolicy::GuardedUdp4 { guard, .. } => guard.expected_ip(),
+        _ => None,
+    }
+}
+
+fn is_private_route(route: &IceRoutePolicy) -> bool {
+    !matches!(route, IceRoutePolicy::Central { .. })
+}
+
+/// Private SDP guard: the remote description must be candidate-free (trickle
+/// carries every candidate through [`validate_private_candidate`]); inline
+/// candidates are rejected before ICE ever sees them.
+fn check_private_description(route: &IceRoutePolicy, sdp: &str) -> Result<(), MediaError> {
+    if is_private_route(route) {
+        validate_private_description(sdp, route_expected_peer(route))
+            .map_err(|e| MediaError::Transport(format!("private sdp rejected: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Private trickle guard: grammar + port validation on every candidate, with
+/// the authenticated expected peer pinned for the guarded variant.
+fn check_private_candidate(route: &IceRoutePolicy, candidate: &str) -> Result<(), MediaError> {
+    if is_private_route(route) {
+        validate_private_candidate(candidate, route_expected_peer(route))
+            .map_err(|e| MediaError::Transport(format!("private candidate rejected: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Route-aware trickle ingest. Strict grammar first — malformed syntax
+/// never reaches ICE — then the candidate is added to the peer connection,
+/// and only after the PC accepts it is the exact remote port authorized on
+/// the already-bound expected IP (typed [`SocketAddrV4`] internally; the
+/// candidate cannot choose the peer). A canceled, rejected, or
+/// description-less add leaves no port behind, so nothing is pre-opened that
+/// ICE did not take; peer connectivity then recovers via retransmit. No
+/// await runs between the successful add and the tuple commit. SDP stays
+/// candidate-free via [`check_private_description`].
+async fn add_private_remote_candidate(
+    pc: &RTCPeerConnection,
+    route: &IceRoutePolicy,
+    candidate: &str,
+) -> Result<(), MediaError> {
+    if let IceRoutePolicy::GuardedUdp4 { guard, .. } = route {
+        let ip = validate_private_candidate(candidate, guard.expected_ip())
+            .map_err(|e| MediaError::Transport(format!("private candidate rejected: {e}")))?;
+        let port = candidate
+            .split_ascii_whitespace()
+            .nth(5)
+            .and_then(|field| field.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .ok_or_else(|| MediaError::Transport("private candidate rejected: bad port".into()))?;
+        let tuple = SocketAddrV4::new(ip, port);
+        add_ice_candidate_all_mlines(pc, candidate).await?;
+        guard.authorize_port_for(tuple).map_err(|_| {
+            MediaError::Transport("private candidate rejected: unauthorized".into())
+        })?;
+        Ok(())
+    } else {
+        check_private_candidate(route, candidate)?;
+        add_ice_candidate_all_mlines(pc, candidate).await
+    }
+}
+
+/// Internal codec selection for the existing PC factory (Stage 0 seam).
+/// `H264` is the default and preserves the production path byte-for-byte
+/// (`register_default_codecs`). `Pyrowave` is an opt-in proto branch only:
+/// explicit private-MIME registration plus Opus for the audio m-line, never
+/// wired to the app constructors. Not a separate factory/network — the
+/// guarded route, trickle validation bytes and ownership stay identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum VideoCodec {
+    #[default]
+    H264,
+    /// Internal proto only (gated/opt-in; never exposed to the app shell).
+    Pyrowave,
+    PyrowaveV2(crate::pyrowave_profile::PyrowaveProfile),
+}
+
 /// Builds the shared API: default codecs (H264 CB mode-1 included, already
 /// carrying goog-remb + ccm fir + nack + nack pli), mDNS DISABLED on both
 /// ends (lesson 2: symmetric, plus redacted census), and the default
 /// interceptors (NACK generator+responder, sender/receiver reports, TWCC
 /// receiver-only) — the loss-recovery half of PLI. The IDR-request half is
 /// the viewer `read_loop` PLI below plus the publisher RTCP task.
-fn build_api() -> Result<webrtc::api::API, MediaError> {
+///
+/// The guarded variant additionally pins ICE to a single UDPMux over the
+/// caller's guard (whose socket port becomes the advertised host-candidate
+/// port) and fails closed when the guard carries no authenticated peer yet:
+/// the template may exist inert, but no PC is built for it until adoption.
+fn build_api(route: &IceRoutePolicy) -> Result<ApiBuild, MediaError> {
+    build_api_with_codec(route, VideoCodec::H264)
+}
+
+/// Codec-selectable core of [`build_api`]. The `H264` arm is the production
+/// default above; the `Pyrowave` arm is the internal proto branch (explicit
+/// private-MIME registration + Opus for audio, no default codecs).
+fn build_api_with_codec(route: &IceRoutePolicy, codec: VideoCodec) -> Result<ApiBuild, MediaError> {
     let mut media_engine = MediaEngine::default();
-    media_engine
-        .register_default_codecs()
-        .map_err(|e| MediaError::Transport(format!("codecs: {e}")))?;
+    match codec {
+        VideoCodec::H264 => {
+            media_engine
+                .register_default_codecs()
+                .map_err(|e| MediaError::Transport(format!("codecs: {e}")))?;
+        }
+        VideoCodec::Pyrowave => {
+            // Internal proto: Pyrowave-only video registration, Opus kept so
+            // the audio m-line shape stays available. No default codecs.
+            crate::pyrowave_rtc::register_codec(&mut media_engine)
+                .map_err(|e| MediaError::Transport(format!("codecs: pyrowave {e:?}")))?;
+            media_engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        capability: opus_codec(),
+                        payload_type: 111,
+                        ..Default::default()
+                    },
+                    RTPCodecType::Audio,
+                )
+                .map_err(|e| MediaError::Transport(format!("codecs: opus {e}")))?;
+        }
+        VideoCodec::PyrowaveV2(profile) => {
+            media_engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        capability: crate::pyrowave_rtc::codec_capability_v2(profile),
+                        payload_type: crate::pyrowave_rtc::PAYLOAD_TYPE_PYROWAVE,
+                        ..Default::default()
+                    },
+                    RTPCodecType::Video,
+                )
+                .map_err(|e| MediaError::Transport(format!("codecs: pyrowave v2 {e}")))?;
+            media_engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        capability: opus_codec(),
+                        payload_type: 111,
+                        ..Default::default()
+                    },
+                    RTPCodecType::Audio,
+                )
+                .map_err(|e| MediaError::Transport(format!("codecs: opus {e}")))?;
+        }
+    }
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .map_err(|e| MediaError::Transport(format!("interceptors: {e}")))?;
     let mut setting_engine = SettingEngine::default();
     setting_engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-    Ok(APIBuilder::default()
+    // Legacy/test-only gathering (compiled out of production builds).
+    #[cfg(test)]
+    if let IceRoutePolicy::PrivateIpv4 { local_ip } = route {
+        setting_engine.set_network_types(vec![NetworkType::Udp4]);
+        let local_ip = *local_ip;
+        setting_engine.set_ip_filter(Box::new(move |ip| ip == IpAddr::V4(local_ip)));
+        setting_engine.set_include_loopback_candidate(local_ip.is_loopback());
+    }
+    let mut guarded = None;
+    if let IceRoutePolicy::GuardedUdp4 { local_ip, guard } = route {
+        // Fail closed: no authenticated peer, no peer connection.
+        if guard.expected_ip().is_none() {
+            return Err(MediaError::Transport(
+                "guarded route not adopted: authorize the peer before start".into(),
+            ));
+        }
+        // The enum field must match the guard's own socket: hand-built
+        // mismatches fail closed here, at use.
+        let bound = guard.local_ipv4().ok_or_else(|| {
+            MediaError::Transport("guarded route needs a bound IPv4 socket".into())
+        })?;
+        if *local_ip != *bound.ip() {
+            return Err(MediaError::Transport(
+                "guarded route local IP mismatch".into(),
+            ));
+        }
+        // One guard serves one PC: clones claimed elsewhere are rejected.
+        guard.claim_for_mux().map_err(|_| {
+            MediaError::Transport("guard already attached to a peer connection".into())
+        })?;
+        setting_engine.set_network_types(vec![NetworkType::Udp4]);
+        let local_ip = *local_ip;
+        setting_engine.set_ip_filter(Box::new(move |ip| ip == IpAddr::V4(local_ip)));
+        setting_engine.set_include_loopback_candidate(local_ip.is_loopback());
+        // Muxed host candidates are gathered from the same local interfaces
+        // (honoring the exact-IP filter above, loopback included for the
+        // fixture path) and share the guard socket's port — no STUN, no
+        // ephemeral sockets. The caller keeps `guard` for teardown/adoption;
+        // the mux holds only the `Arc` delegate.
+        let mux = UDPMuxDefault::new(UDPMuxParams::new(SharedGuard(Arc::clone(guard))));
+        setting_engine.set_udp_network(UDPNetwork::Muxed(mux.clone()));
+        // Armed from here: GuardedNet::drop revokes synchronously and closes
+        // the mux detached-bounded, so any later await (PC creation, track
+        // setup) is cancellation-safe without an explicit scope.
+        guarded = Some(GuardedNet {
+            guard: Arc::clone(guard),
+            mux,
+        });
+    }
+    let api = APIBuilder::default()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .with_setting_engine(setting_engine)
-        .build())
+        .build();
+    Ok(ApiBuild { api, guarded })
 }
 
 /// Apply one trickle candidate to every m-line (audio+video). Hardcoding
@@ -1254,11 +2319,7 @@ async fn add_ice_candidate_all_mlines(
         let init = RTCIceCandidateInit {
             candidate: candidate.to_owned(),
             sdp_mid: None,
-            sdp_mline_index: if index == n {
-                None
-            } else {
-                Some(index as u16)
-            },
+            sdp_mline_index: if index == n { None } else { Some(index as u16) },
             username_fragment: None,
         };
         match pc.add_ice_candidate(init).await {
@@ -1271,18 +2332,27 @@ async fn add_ice_candidate_all_mlines(
     } else {
         Err(MediaError::Transport(format!(
             "add candidate: {}",
-            last.map(|e| e.to_string()).unwrap_or_else(|| "failed".into())
+            last.map(|e| e.to_string())
+                .unwrap_or_else(|| "failed".into())
         )))
     }
 }
 
-fn rtc_config(ice_servers: Option<Vec<String>>) -> RTCConfiguration {
-    let urls = ice_servers.unwrap_or_else(|| vec!["stun:stun.l.google.com:19302".to_owned()]);
-    RTCConfiguration {
-        ice_servers: vec![RTCIceServer {
-            urls,
+fn rtc_config(route: &IceRoutePolicy) -> RTCConfiguration {
+    let ice_servers = match route {
+        IceRoutePolicy::Central { ice_servers } => vec![RTCIceServer {
+            urls: ice_servers
+                .clone()
+                .unwrap_or_else(|| vec!["stun:stun.l.google.com:19302".to_owned()]),
             ..Default::default()
         }],
+        // Legacy/test-only gathering: no servers, like the guarded route.
+        #[cfg(test)]
+        IceRoutePolicy::PrivateIpv4 { .. } => Vec::new(),
+        IceRoutePolicy::GuardedUdp4 { .. } => Vec::new(),
+    };
+    RTCConfiguration {
+        ice_servers,
         ..Default::default()
     }
 }
@@ -1393,9 +2463,54 @@ pub struct Publisher {
     listener: u64,
     stopped: Arc<AtomicBool>,
     rtcp_task: Option<tokio::task::JoinHandle<()>>,
+    route: IceRoutePolicy,
+    guarded: Option<GuardedNet>,
+    gamepad_channels: Option<HostChannels>,
+    gamepad_attach_started: bool,
+    negotiation_started: AtomicBool,
 }
 
 impl Publisher {
+    /// Attach optional gamepad channels to this same guarded H.264 peer.
+    /// Call only after local verification of the active share/watch fence and
+    /// before `create_offer`. This is not a grant; callers own session revoke.
+    pub async fn attach_gamepad_channels(&mut self, fence: Fence) -> Result<(), MediaError> {
+        ensure_gamepad_attachable(
+            &self.route,
+            self.stopped.load(Ordering::Acquire),
+            self.negotiation_started.load(Ordering::Acquire),
+            self.gamepad_attach_started,
+            Some(fence),
+        )?;
+        // Reserve before awaiting so cancellation cannot permit a second attach.
+        self.gamepad_attach_started = true;
+        self.gamepad_channels = Some(
+            HostChannels::attach(&self.pc, fence)
+                .await
+                .map_err(map_gamepad_channel_error)?,
+        );
+        Ok(())
+    }
+
+    pub fn gamepad_channels(&self) -> Option<&HostChannels> {
+        self.gamepad_channels.as_ref()
+    }
+
+    /// Transfer the sole host-channel authorization object to its app-level
+    /// owner after attachment. The `Publisher` retains the peer connection
+    /// and guarded transport; the receiving owner must drop/disconnect the
+    /// channels during its own teardown so their local authorization closes.
+    /// Attachment remains at-most-once even after this `Option` is taken.
+    pub fn take_gamepad_channels(&mut self) -> Option<HostChannels> {
+        self.gamepad_channels.take()
+    }
+
+    /// Returns a redacted summary of the currently selected ICE pair, or
+    /// `None` until ICE has nominated a pair.
+    pub async fn selected_ice_route(&self) -> Option<SelectedIceRoute> {
+        selected_ice_route(&self.pc).await
+    }
+
     /// Starts publishing `source` at `quality` with automatic engine
     /// selection (hardware where the probe passes, explicit software
     /// fallback otherwise). Needs a running tokio runtime.
@@ -1425,15 +2540,8 @@ impl Publisher {
         ice_servers: Option<Vec<String>>,
         event_tx: mpsc::UnboundedSender<MediaEvent>,
     ) -> Result<Self, MediaError> {
-        Self::start_with_profile_and_audio(
-            source,
-            profile,
-            engine,
-            ice_servers,
-            event_tx,
-            None,
-        )
-        .await
+        Self::start_with_profile_and_audio(source, profile, engine, ice_servers, event_tx, None)
+            .await
     }
 
     pub async fn start_with_profile_and_audio(
@@ -1444,18 +2552,37 @@ impl Publisher {
         event_tx: mpsc::UnboundedSender<MediaEvent>,
         audio_rx: Option<std::sync::mpsc::Receiver<EncodedAudioPacket>>,
     ) -> Result<Self, MediaError> {
+        Self::start_with_profile_and_audio_route(
+            source,
+            profile,
+            engine,
+            IceRoutePolicy::central(ice_servers),
+            event_tx,
+            audio_rx,
+        )
+        .await
+    }
+
+    pub async fn start_with_profile_and_audio_route(
+        source: VideoSource,
+        profile: QualityProfile,
+        engine: EngineKind,
+        route: IceRoutePolicy,
+        event_tx: mpsc::UnboundedSender<MediaEvent>,
+        audio_rx: Option<std::sync::mpsc::Receiver<EncodedAudioPacket>>,
+    ) -> Result<Self, MediaError> {
         profile
             .validate()
             .map_err(|e| MediaError::Codec(format!("profile: {e}")))?;
         // Shared redacted ICE census: trickle handler bumps it, loops
         // snapshot it into Stats. Kinds/families only, never addresses.
         let census = Arc::new(std::sync::Mutex::new(CandidateCensus::default()));
-        let api = build_api()?;
-        let pc = Arc::new(
-            api.new_peer_connection(rtc_config(ice_servers))
-                .await
-                .map_err(|e| MediaError::Transport(format!("pc: {e}")))?,
-        );
+        let built = build_api(&route)?;
+        let (pc, guarded) = new_guarded_pc(&built.api, &route, built.guarded).await?;
+        // From here on, any early error or cancellation must tear down the
+        // freshly claimed transport: the RAII scope owns that (explicit
+        // adopt below on success).
+        let setup = GuardedSetup::new(guarded);
         let track = Arc::new(TrackLocalStaticSample::new(
             video_codec(),
             "video".to_owned(),
@@ -1498,14 +2625,19 @@ impl Publisher {
         let (reconfig_tx, reconfig_rx) = std::sync::mpsc::channel::<QualityProfile>();
         let encode_stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
-        let listeners = Arc::new(std::sync::Mutex::new(HashMap::from([(0, event_tx.clone())])));
+        let listeners = Arc::new(std::sync::Mutex::new(HashMap::from([(
+            0,
+            event_tx.clone(),
+        )])));
         let (encode_events, mut encode_event_rx) = mpsc::unbounded_channel::<MediaEvent>();
         {
             let listeners = Arc::clone(&listeners);
             tokio::spawn(async move {
                 while let Some(event) = encode_event_rx.recv().await {
                     if let Ok(listeners) = listeners.lock() {
-                        for tx in listeners.values() { let _ = tx.send(event.clone()); }
+                        for tx in listeners.values() {
+                            let _ = tx.send(event.clone());
+                        }
                     }
                 }
             });
@@ -1520,7 +2652,18 @@ impl Publisher {
             std::thread::Builder::new()
                 .name("golive-encode".into())
                 .spawn(move || {
-                    encode_loop(source, profile, engine, &stop, &slot, &backend, &census, &event_tx, &reconfig_rx, &intra);
+                    encode_loop(
+                        source,
+                        profile,
+                        engine,
+                        &stop,
+                        &slot,
+                        &backend,
+                        &census,
+                        &event_tx,
+                        &reconfig_rx,
+                        &intra,
+                    );
                 })
                 .map_err(|e| MediaError::Codec(format!("encode thread: {e}")))?
         };
@@ -1541,7 +2684,8 @@ impl Publisher {
                         prev_padding_packets: 0,
                     };
                     let audio_track = Arc::clone(&audio_track);
-                    let _ = runtime.block_on(async move { audio_track.write_sample(&sample).await });
+                    let _ =
+                        runtime.block_on(async move { audio_track.write_sample(&sample).await });
                 }
             });
         }
@@ -1567,12 +2711,15 @@ impl Publisher {
                     };
                     let started = trace.start();
                     let result = track.write_sample(&sample).await;
-                    trace.record(TraceSample {
-                        frames: result.is_ok() as u64,
-                        bytes: sample.data.len() as u64,
-                        errors: result.is_err() as u64,
-                        ..Default::default()
-                    }, started);
+                    trace.record(
+                        TraceSample {
+                            frames: result.is_ok() as u64,
+                            bytes: sample.data.len() as u64,
+                            errors: result.is_err() as u64,
+                            ..Default::default()
+                        },
+                        started,
+                    );
                     // A closing binding must not stop the other peers. WebRTC
                     // writes all bindings before returning aggregate errors.
                     // The producer's poison pill ends the source explicitly.
@@ -1591,7 +2738,10 @@ impl Publisher {
                     match sender.read_rtcp().await {
                         Ok((pkts, _)) => {
                             for pkt in &pkts {
-                                if pkt.as_any().downcast_ref::<PictureLossIndication>().is_some()
+                                if pkt
+                                    .as_any()
+                                    .downcast_ref::<PictureLossIndication>()
+                                    .is_some()
                                     || pkt.as_any().downcast_ref::<FullIntraRequest>().is_some()
                                 {
                                     intra.store(true, Ordering::Release);
@@ -1606,10 +2756,25 @@ impl Publisher {
         };
 
         Ok(Self {
-            pc, event_tx, stopped, listener: 0, rtcp_task: Some(rtcp_task),
+            pc,
+            event_tx,
+            stopped,
+            listener: 0,
+            rtcp_task: Some(rtcp_task),
+            route,
+            guarded: setup.adopt(),
+            gamepad_channels: None,
+            gamepad_attach_started: false,
+            negotiation_started: AtomicBool::new(false),
             shared: Arc::new(SharedEncoder {
-                track, encode_stop, encode_thread: std::sync::Mutex::new(Some(encode_thread)),
-                reconfig_tx, slot, backend, intra_requested, listeners,
+                track,
+                encode_stop,
+                encode_thread: std::sync::Mutex::new(Some(encode_thread)),
+                reconfig_tx,
+                slot,
+                backend,
+                intra_requested,
+                listeners,
                 next_listener: std::sync::atomic::AtomicU64::new(1),
             }),
         })
@@ -1623,42 +2788,208 @@ impl Publisher {
         event_tx: mpsc::UnboundedSender<MediaEvent>,
         audio_rx: Option<std::sync::mpsc::Receiver<EncodedAudioPacket>>,
     ) -> Result<Self, MediaError> {
+        self.fork_with_route(IceRoutePolicy::central(ice_servers), event_tx, audio_rx)
+            .await
+    }
+
+    pub async fn fork_with_route(
+        &self,
+        route: IceRoutePolicy,
+        event_tx: mpsc::UnboundedSender<MediaEvent>,
+        audio_rx: Option<std::sync::mpsc::Receiver<EncodedAudioPacket>>,
+    ) -> Result<Self, MediaError> {
+        if self.guarded.is_some() {
+            // A guarded parent may never fork to central/default (or to any
+            // route through this entry): the fork would escape the guard.
+            // Mint a fresh guard per fork via `fork_with_guard`.
+            return Err(MediaError::Transport(
+                "guarded publisher cannot fork to unguarded route; use fork_with_guard".into(),
+            ));
+        }
+        if matches!(route, IceRoutePolicy::GuardedUdp4 { .. }) {
+            // A fork is a second PC: sharing the route's guard/mux would
+            // break the distinct-guard-per-PC invariant. Fail closed and
+            // point at `fork_with_guard` (fresh guard per fork).
+            return Err(MediaError::Transport(
+                "guarded fork requires fork_with_guard (fresh guard per PC)".into(),
+            ));
+        }
         if self.stopped.load(Ordering::Acquire) || self.shared.encode_stop.load(Ordering::Acquire) {
             return Err(MediaError::Closed);
         }
-        let pc = Arc::new(build_api()?.new_peer_connection(rtc_config(ice_servers)).await
-            .map_err(|e| MediaError::Transport(format!("pc: {e}")))?);
-        let sender = pc.add_track(self.shared.track.clone()).await
+        let built = build_api(&route)?;
+        let (pc, guarded) = new_guarded_pc(&built.api, &route, built.guarded).await?;
+        let sender = pc
+            .add_track(self.shared.track.clone())
+            .await
             .map_err(|e| MediaError::Transport(format!("add_track: {e}")))?;
         let stopped = Arc::new(AtomicBool::new(false));
         if let Some(audio_rx) = audio_rx {
-            let track = Arc::new(TrackLocalStaticSample::new(opus_codec(), "audio".into(), "golive".into()));
-            pc.add_track(track.clone()).await.map_err(|e| MediaError::Transport(format!("add_audio_track: {e}")))?;
+            let track = Arc::new(TrackLocalStaticSample::new(
+                opus_codec(),
+                "audio".into(),
+                "golive".into(),
+            ));
+            pc.add_track(track.clone())
+                .await
+                .map_err(|e| MediaError::Transport(format!("add_audio_track: {e}")))?;
             let stop = stopped.clone();
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 while !stop.load(Ordering::Acquire) {
-                    let Ok(packet) = audio_rx.recv_timeout(Duration::from_millis(20)) else { continue };
-                    let sample = Sample { data: Bytes::from(packet.data), duration: packet.duration, ..Default::default() };
+                    let Ok(packet) = audio_rx.recv_timeout(Duration::from_millis(20)) else {
+                        continue;
+                    };
+                    let sample = Sample {
+                        data: Bytes::from(packet.data),
+                        duration: packet.duration,
+                        ..Default::default()
+                    };
                     let _ = runtime.block_on(track.write_sample(&sample));
                 }
             });
         }
         for transceiver in pc.get_transceivers().await {
-            transceiver.set_direction(RTCRtpTransceiverDirection::Sendonly).await;
+            transceiver
+                .set_direction(RTCRtpTransceiverDirection::Sendonly)
+                .await;
         }
-        wire_ice_events(&pc, &event_tx, &Arc::new(std::sync::Mutex::new(CandidateCensus::default())));
+        wire_ice_events(
+            &pc,
+            &event_tx,
+            &Arc::new(std::sync::Mutex::new(CandidateCensus::default())),
+        );
         let intra = self.shared.intra_requested.clone();
         let rtcp_task = tokio::spawn(async move {
             while let Ok((packets, _)) = sender.read_rtcp().await {
-                if packets.iter().any(|packet| packet.as_any().is::<PictureLossIndication>() || packet.as_any().is::<FullIntraRequest>()) {
+                if packets.iter().any(|packet| {
+                    packet.as_any().is::<PictureLossIndication>()
+                        || packet.as_any().is::<FullIntraRequest>()
+                }) {
                     intra.store(true, Ordering::Release);
                 }
             }
         });
         let listener = self.shared.next_listener.fetch_add(1, Ordering::Relaxed);
-        self.shared.listeners.lock().unwrap().insert(listener, event_tx.clone());
-        Ok(Self { pc, event_tx, stopped, listener, shared: self.shared.clone(), rtcp_task: Some(rtcp_task) })
+        self.shared
+            .listeners
+            .lock()
+            .unwrap()
+            .insert(listener, event_tx.clone());
+        Ok(Self {
+            pc,
+            event_tx,
+            stopped,
+            listener,
+            shared: self.shared.clone(),
+            rtcp_task: Some(rtcp_task),
+            route,
+            guarded,
+            gamepad_channels: None,
+            gamepad_attach_started: false,
+            negotiation_started: AtomicBool::new(false),
+        })
+    }
+
+    /// Fork onto a fresh guarded transport: the caller mints a new adopted
+    /// guard (new socket) per fork, keeping the distinct-guard-per-PC
+    /// invariant that `fork_with_route` refuses to break. The local IP is
+    /// derived from the guard's own socket.
+    pub async fn fork_with_guard(
+        &self,
+        guard: Arc<GuardedUdp>,
+        event_tx: mpsc::UnboundedSender<MediaEvent>,
+        audio_rx: Option<std::sync::mpsc::Receiver<EncodedAudioPacket>>,
+    ) -> Result<Self, MediaError> {
+        let route = IceRoutePolicy::guarded_udp4(guard)?;
+        self.fork_with_guarded_route(route, event_tx, audio_rx)
+            .await
+    }
+
+    async fn fork_with_guarded_route(
+        &self,
+        route: IceRoutePolicy,
+        event_tx: mpsc::UnboundedSender<MediaEvent>,
+        audio_rx: Option<std::sync::mpsc::Receiver<EncodedAudioPacket>>,
+    ) -> Result<Self, MediaError> {
+        if self.stopped.load(Ordering::Acquire) || self.shared.encode_stop.load(Ordering::Acquire) {
+            return Err(MediaError::Closed);
+        }
+        let built = build_api(&route)?;
+        let (pc, guarded) = new_guarded_pc(&built.api, &route, built.guarded).await?;
+        // Same RAII ownership as publisher start: early errors or
+        // cancellation tear down the fresh claim; adopt on success.
+        let setup = GuardedSetup::new(guarded);
+        let sender = pc
+            .add_track(self.shared.track.clone())
+            .await
+            .map_err(|e| MediaError::Transport(format!("add_track: {e}")))?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        if let Some(audio_rx) = audio_rx {
+            let track = Arc::new(TrackLocalStaticSample::new(
+                opus_codec(),
+                "audio".into(),
+                "golive".into(),
+            ));
+            pc.add_track(track.clone())
+                .await
+                .map_err(|e| MediaError::Transport(format!("add_audio_track: {e}")))?;
+            let stop = stopped.clone();
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok(packet) = audio_rx.recv_timeout(Duration::from_millis(20)) else {
+                        continue;
+                    };
+                    let sample = Sample {
+                        data: Bytes::from(packet.data),
+                        duration: packet.duration,
+                        ..Default::default()
+                    };
+                    let _ = runtime.block_on(track.write_sample(&sample));
+                }
+            });
+        }
+        for transceiver in pc.get_transceivers().await {
+            transceiver
+                .set_direction(RTCRtpTransceiverDirection::Sendonly)
+                .await;
+        }
+        wire_ice_events(
+            &pc,
+            &event_tx,
+            &Arc::new(std::sync::Mutex::new(CandidateCensus::default())),
+        );
+        let intra = self.shared.intra_requested.clone();
+        let rtcp_task = tokio::spawn(async move {
+            while let Ok((packets, _)) = sender.read_rtcp().await {
+                if packets.iter().any(|packet| {
+                    packet.as_any().is::<PictureLossIndication>()
+                        || packet.as_any().is::<FullIntraRequest>()
+                }) {
+                    intra.store(true, Ordering::Release);
+                }
+            }
+        });
+        let listener = self.shared.next_listener.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .listeners
+            .lock()
+            .unwrap()
+            .insert(listener, event_tx.clone());
+        Ok(Self {
+            pc,
+            event_tx,
+            stopped,
+            listener,
+            shared: self.shared.clone(),
+            rtcp_task: Some(rtcp_task),
+            route,
+            guarded: setup.adopt(),
+            gamepad_channels: None,
+            gamepad_attach_started: false,
+            negotiation_started: AtomicBool::new(false),
+        })
     }
 
     /// Next encoded unit starts with an IDR. Used when a watcher joins after
@@ -1681,13 +3012,18 @@ impl Publisher {
         profile
             .validate()
             .map_err(|e| MediaError::Codec(format!("profile: {e}")))?;
-        if self.stopped.load(Ordering::Acquire) { return Err(MediaError::Closed); }
-        self.shared.reconfig_tx.send(profile)
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(MediaError::Closed);
+        }
+        self.shared
+            .reconfig_tx
+            .send(profile)
             .map_err(|_| MediaError::Closed)?;
         Ok(())
     }
 
     pub async fn create_offer(&self) -> Result<String, MediaError> {
+        self.negotiation_started.store(true, Ordering::Release);
         let offer = self
             .pc
             .create_offer(None)
@@ -1702,6 +3038,7 @@ impl Publisher {
     }
 
     pub async fn set_remote_answer(&self, sdp: &str) -> Result<(), MediaError> {
+        check_private_description(&self.route, sdp)?;
         let answer = RTCSessionDescription::answer(sdp.to_owned())
             .map_err(|e| MediaError::Transport(format!("parse answer: {e}")))?;
         self.pc
@@ -1712,30 +3049,61 @@ impl Publisher {
     }
 
     pub async fn add_remote_candidate(&self, candidate: &str) -> Result<(), MediaError> {
-        add_ice_candidate_all_mlines(&self.pc, candidate).await
+        add_private_remote_candidate(&self.pc, &self.route, candidate).await
     }
 
-    /// Bounded idempotent stop: flag, timed PC close, poison the pump so it
-    /// cannot park in `take()` forever, abort the RTCP task, thread join.
+    /// Bounded idempotent stop: flag, timed PC close, guarded transport
+    /// teardown (mux first so its worker exits cleanly, then the guard so no
+    /// socket path can outlive the session), poison the pump so it cannot
+    /// park in `take()` forever, abort the RTCP task, thread join.
     /// Never wedges.
+    ///
+    /// Cancellation-safe: the flag flips and the guard revokes synchronously
+    /// on entry, then the whole teardown runs in a detached task that always
+    /// runs to completion — cancelling `stop()` cannot strand the mux, the
+    /// worker, or the encode thread, and a retried `stop()` observes the flag
+    /// and returns while teardown finishes independently.
     pub async fn stop(&mut self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.pc.close()).await;
-        if let Some(handle) = self.rtcp_task.take() { handle.abort(); }
-        let last = {
-            let mut listeners = self.shared.listeners.lock().unwrap();
-            listeners.remove(&self.listener);
-            listeners.is_empty()
-        };
-        if last {
-            self.shared.encode_stop.store(true, Ordering::Release);
-            self.shared.slot.poison();
-            let thread = self.shared.encode_thread.lock().unwrap().take();
-            if let Some(thread) = thread { let _ = tokio::task::spawn_blocking(move || thread.join()).await; }
+        // Synchronously revoke the guarded transport on entry, before any
+        // await: waiters unblock and sends fail even if teardown stalls.
+        if let Some(net) = self.guarded.as_ref() {
+            net.guard.revoke();
         }
-        let _ = self.event_tx.send(MediaEvent::Stats(MediaStats::default()));
+        let pc = Arc::clone(&self.pc);
+        let guarded = self.guarded.take();
+        let rtcp = self.rtcp_task.take();
+        let shared = Arc::clone(&self.shared);
+        let listener = self.listener;
+        let event_tx = self.event_tx.clone();
+        let teardown = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), pc.close()).await;
+            if let Some(net) = guarded {
+                net.shutdown().await;
+            }
+            if let Some(handle) = rtcp {
+                handle.abort();
+            }
+            let last = match shared.listeners.lock() {
+                Ok(mut listeners) => {
+                    listeners.remove(&listener);
+                    listeners.is_empty()
+                }
+                Err(_) => false,
+            };
+            if last {
+                shared.encode_stop.store(true, Ordering::Release);
+                shared.slot.poison();
+                let thread = shared.encode_thread.lock().unwrap().take();
+                if let Some(thread) = thread {
+                    let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+                }
+            }
+            let _ = event_tx.send(MediaEvent::Stats(MediaStats::default()));
+        });
+        let _ = teardown.await;
     }
 }
 
@@ -1785,7 +3153,11 @@ fn encode_loop(
     // step-down) never rebuild. Cleared on every applied reconfig.
     let mut retarget_cache: Option<((usize, usize), (usize, usize))> = None;
     let mut ext_last: Option<I420Frame> = None;
-    let mut scaled = I420Frame { w: 0, h: 0, data: Vec::new() };
+    let mut scaled = I420Frame {
+        w: 0,
+        h: 0,
+        data: Vec::new(),
+    };
     let mut consecutive_skips: u32 = 0;
     let mut encode_trace = Trace::new(Stage::Encode);
     let mut source_trace = Trace::new(Stage::Source);
@@ -1829,12 +3201,18 @@ fn encode_loop(
         }
         // Wait before conversion/encode, preserving every compressed reference.
         // Once capacity returns, take the newest raw capture frame.
-        if !slot.wait_for_capacity(stop) { break; }
+        if !slot.wait_for_capacity(stop) {
+            break;
+        }
         let now = Instant::now();
-        if next_deadline > now { std::thread::sleep(next_deadline - now); }
+        if next_deadline > now {
+            std::thread::sleep(next_deadline - now);
+        }
         let frame_time = Instant::now();
         next_deadline += profile.frame_duration();
-        if next_deadline <= frame_time { next_deadline = frame_time + profile.frame_duration(); }
+        if next_deadline <= frame_time {
+            next_deadline = frame_time + profile.frame_duration();
+        }
         // 2. Fetch one frame at the current target dims. CPU frames scale
         // here; GPU buffers stay retained until the encode step routes
         // them (zero-copy submit or one conversion — see below).
@@ -1845,9 +3223,16 @@ fn encode_loop(
         let frame: PendingFrame = match &source {
             VideoSource::MovieFile(_) => {
                 let frames = movie_frames.as_ref().expect("preloaded above");
-                PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(&frames[(n as usize) % frames.len()], target.0, target.1, &mut scaled)))
+                PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(
+                    &frames[(n as usize) % frames.len()],
+                    target.0,
+                    target.1,
+                    &mut scaled,
+                )))
             }
-            VideoSource::SyntheticBall => PendingFrame::Cpu(Cow::Owned(synthetic_frame(target.0, target.1, n))),
+            VideoSource::SyntheticBall => {
+                PendingFrame::Cpu(Cow::Owned(synthetic_frame(target.0, target.1, n)))
+            }
             VideoSource::External(ext) => match {
                 let started = source_trace.start();
                 let mut received = ext.rx.recv_timeout(EXT_TICK);
@@ -1858,14 +3243,24 @@ fn encode_loop(
                         raw_dropped += 1;
                     }
                 }
-                source_trace.record(TraceSample {
-                    frames: received.is_ok() as u64,
-                    dropped: raw_dropped,
-                    gpu_frames: matches!(&received, Ok(ExternalFrame::Gpu(_))) as u64,
-                    timeouts: matches!(&received, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) as u64,
-                    errors: matches!(&received, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) as u64,
-                    target_fps: profile.fps, ..Default::default()
-                }, started);
+                source_trace.record(
+                    TraceSample {
+                        frames: received.is_ok() as u64,
+                        dropped: raw_dropped,
+                        gpu_frames: matches!(&received, Ok(ExternalFrame::Gpu(_))) as u64,
+                        timeouts: matches!(
+                            &received,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        ) as u64,
+                        errors: matches!(
+                            &received,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                        ) as u64,
+                        target_fps: profile.fps,
+                        ..Default::default()
+                    },
+                    started,
+                );
                 received
             } {
                 Ok(ExternalFrame::Cpu(frame)) => {
@@ -1876,29 +3271,55 @@ fn encode_loop(
                         &profile,
                     );
                     try_retarget_encoder(
-                        &mut encoder, &mut target, &profile, engine,
-                        &mut generation, &backend, &event_tx, census, needed,
+                        &mut encoder,
+                        &mut target,
+                        &profile,
+                        engine,
+                        &mut generation,
+                        &backend,
+                        &event_tx,
+                        census,
+                        needed,
                         &mut retarget_cache,
                     );
-                    PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(ext_last.as_ref().unwrap(), target.0, target.1, &mut scaled)))
+                    PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(
+                        ext_last.as_ref().unwrap(),
+                        target.0,
+                        target.1,
+                        &mut scaled,
+                    )))
                 }
                 // Retained GPU buffer: ownership moves into the encode
                 // step (submit or convert); a drop there releases it.
                 Ok(ExternalFrame::Gpu(gpu)) => {
                     let needed = encode_target_for_frame(gpu.w as usize, gpu.h as usize, &profile);
                     try_retarget_encoder(
-                        &mut encoder, &mut target, &profile, engine,
-                        &mut generation, &backend, &event_tx, census, needed,
+                        &mut encoder,
+                        &mut target,
+                        &profile,
+                        engine,
+                        &mut generation,
+                        &backend,
+                        &event_tx,
+                        census,
+                        needed,
                         &mut retarget_cache,
                     );
                     PendingFrame::Gpu(gpu)
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => match cpu_holdover_on_timeout(ext_last.as_ref()) {
-                    Some(last) => PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(last, target.0, target.1, &mut scaled))),
-                    None => {
-                        continue;
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    match cpu_holdover_on_timeout(ext_last.as_ref()) {
+                        Some(last) => PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(
+                            last,
+                            target.0,
+                            target.1,
+                            &mut scaled,
+                        ))),
+                        None => {
+                            continue;
+                        }
                     }
-                },
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = event_tx.send(MediaEvent::Error(format!(
                         "screen source ended ({})",
@@ -1915,19 +3336,39 @@ fn encode_loop(
             PendingFrame::Cpu(frame) => encoder.encode_frame(&frame),
             PendingFrame::Gpu(gpu) => encode_gpu_frame(&mut encoder, gpu, target),
         };
-        let cpu_elapsed = cpu_start.zip(cpu_start.and_then(|_| THREAD_CPU_CLOCK.get().and_then(|clock| clock())))
+        let cpu_elapsed = cpu_start
+            .zip(cpu_start.and_then(|_| THREAD_CPU_CLOCK.get().and_then(|clock| clock())))
             .map(|(start, end)| end.saturating_sub(start));
-        if started.is_some() { encode_trace.record(TraceSample {
-            cpu_work_us: cpu_elapsed.unwrap_or(0), cpu_samples: cpu_elapsed.is_some() as u64,
-            max_cpu_work_us: cpu_elapsed.unwrap_or(0),
-            frames: matches!(&encoded, Ok(Some(_))) as u64,
-            bytes: encoded.as_ref().ok().and_then(|u| u.as_ref()).map(|u| u.len() as u64).unwrap_or(0),
-            keyframes: encoded.as_ref().ok().and_then(|u| u.as_ref()).map(|u| contains_idr(u) as u64).unwrap_or(0),
-            dropped: matches!(&encoded, Ok(None)) as u64, errors: encoded.is_err() as u64,
-            intra_applied,
-            width: target.0 as u32, height: target.1 as u32, target_fps: profile.fps,
-            ..Default::default()
-        }, started); }
+        if started.is_some() {
+            encode_trace.record(
+                TraceSample {
+                    cpu_work_us: cpu_elapsed.unwrap_or(0),
+                    cpu_samples: cpu_elapsed.is_some() as u64,
+                    max_cpu_work_us: cpu_elapsed.unwrap_or(0),
+                    frames: matches!(&encoded, Ok(Some(_))) as u64,
+                    bytes: encoded
+                        .as_ref()
+                        .ok()
+                        .and_then(|u| u.as_ref())
+                        .map(|u| u.len() as u64)
+                        .unwrap_or(0),
+                    keyframes: encoded
+                        .as_ref()
+                        .ok()
+                        .and_then(|u| u.as_ref())
+                        .map(|u| contains_idr(u) as u64)
+                        .unwrap_or(0),
+                    dropped: matches!(&encoded, Ok(None)) as u64,
+                    errors: encoded.is_err() as u64,
+                    intra_applied,
+                    width: target.0 as u32,
+                    height: target.1 as u32,
+                    target_fps: profile.fps,
+                    ..Default::default()
+                },
+                started,
+            );
+        }
         match encoded {
             Ok(Some(unit)) => {
                 consecutive_skips = 0;
@@ -1951,16 +3392,12 @@ fn encode_loop(
             }
         }
         n += 1;
-
     }
 }
 
 /// Publishes the live encoder backend for counters/diagnostics.
 // Best-effort (a poisoned cell keeps its last value; readers use `None`).
-fn note_backend(
-    backend: &Arc<std::sync::Mutex<Option<&'static str>>>,
-    name: &'static str,
-) {
+fn note_backend(backend: &Arc<std::sync::Mutex<Option<&'static str>>>, name: &'static str) {
     if let Ok(mut guard) = backend.lock() {
         *guard = Some(name);
     }
@@ -1993,12 +3430,10 @@ fn encode_gpu_frame(
         }
         VideoEncoder::Hardware(enc) => {
             let raw = gpu.take(); // adopt the +1; Drop goes inert
-            // SAFETY: adopted from a live +1 (handler retain); from_raw
-            // reconstitutes exactly one owner, dropped at fn end.
+                                  // SAFETY: adopted from a live +1 (handler retain); from_raw
+                                  // reconstitutes exactly one owner, dropped at fn end.
             let pixel = std::ptr::NonNull::new(raw as *mut objc2_core_video::CVPixelBuffer)
-                .map(|nn| unsafe {
-                    objc2_core_foundation::CFRetained::from_raw(nn)
-                });
+                .map(|nn| unsafe { objc2_core_foundation::CFRetained::from_raw(nn) });
             match pixel {
                 Some(pixel) => enc.encode_cv_pixel_buffer(pixel),
                 // Null adopt (cannot happen from the handler): transient
@@ -2083,7 +3518,11 @@ fn gpu_to_i420(gpu: &GpuPixelBuffer) -> Result<I420Frame, MediaError> {
 
 /// Native source dims for target resolution (synthetic generates at will;
 /// movie reports its file; external is unknown until frames arrive).
-fn native_dims(source: &VideoSource, profile: &QualityProfile, movie: Option<&Vec<I420Frame>>) -> (u32, u32) {
+fn native_dims(
+    source: &VideoSource,
+    profile: &QualityProfile,
+    movie: Option<&Vec<I420Frame>>,
+) -> (u32, u32) {
     match source {
         VideoSource::SyntheticBall => (profile.w, profile.h),
         VideoSource::MovieFile(_) => movie
@@ -2236,7 +3675,8 @@ fn apply_reconfig(
     movie: Option<&Vec<I420Frame>>,
     engine: EngineKind,
 ) -> Result<(VideoEncoder, (usize, usize)), MediaError> {
-    next.validate().map_err(|e| MediaError::Codec(format!("profile: {e}")))?;
+    next.validate()
+        .map_err(|e| MediaError::Codec(format!("profile: {e}")))?;
     build_encoder(next, source, engine, movie)
 }
 
@@ -2245,8 +3685,7 @@ fn apply_reconfig(
 /// Native (not target) size is kept so reconfigs never upscale beyond the
 /// file (see `normalize_dims`).
 fn preload_movie(path: &PathBuf) -> Result<Vec<I420Frame>, MediaError> {
-    let bytes =
-        std::fs::read(path).map_err(|e| MediaError::Source(format!("read movie: {e}")))?;
+    let bytes = std::fs::read(path).map_err(|e| MediaError::Source(format!("read movie: {e}")))?;
     if bytes.len() > 256 * 1024 * 1024 {
         return Err(MediaError::Source("movie over 256 MiB".into()));
     }
@@ -2255,11 +3694,18 @@ fn preload_movie(path: &PathBuf) -> Result<Vec<I420Frame>, MediaError> {
     let mut frames = Vec::new();
     let mut unit = Vec::<u8>::new();
     let mut unit_has_vcl = false;
-    let flush = |unit: &mut Vec<u8>, unit_has_vcl: &mut bool, decoder: &mut Decoder, frames: &mut Vec<I420Frame>| -> Result<(), MediaError> {
+    let flush = |unit: &mut Vec<u8>,
+                 unit_has_vcl: &mut bool,
+                 decoder: &mut Decoder,
+                 frames: &mut Vec<I420Frame>|
+     -> Result<(), MediaError> {
         if unit.is_empty() {
             return Ok(());
         }
-        if let Some(yuv) = decoder.decode(unit).map_err(|e| MediaError::Codec(format!("movie decode: {e}")))? {
+        if let Some(yuv) = decoder
+            .decode(unit)
+            .map_err(|e| MediaError::Codec(format!("movie decode: {e}")))?
+        {
             let [slice] = yuv.split::<1>();
             frames.push(contiguous_i420(&slice));
         }
@@ -2322,9 +3768,39 @@ fn contiguous_i420(slice: &openh264::formats::YUVSlices<'_>) -> I420Frame {
 pub struct NativeViewer {
     pc: Arc<RTCPeerConnection>,
     stopped: Arc<AtomicBool>,
+    route: IceRoutePolicy,
+    guarded: Option<GuardedNet>,
+    gamepad_channels: Option<ViewerChannels>,
+    gamepad_attach_started: bool,
+    negotiation_started: AtomicBool,
 }
 
 impl NativeViewer {
+    /// Attach optional gamepad channels to this same guarded H.264 peer.
+    /// Call before `set_remote_offer`; this does not authorize gamepad input.
+    pub fn attach_gamepad_channels(&mut self) -> Result<(), MediaError> {
+        ensure_gamepad_attachable(
+            &self.route,
+            self.stopped.load(Ordering::Acquire),
+            self.negotiation_started.load(Ordering::Acquire),
+            self.gamepad_attach_started,
+            None,
+        )?;
+        self.gamepad_attach_started = true;
+        self.gamepad_channels = Some(ViewerChannels::attach(&self.pc));
+        Ok(())
+    }
+
+    pub fn gamepad_channels(&self) -> Option<&ViewerChannels> {
+        self.gamepad_channels.as_ref()
+    }
+
+    /// Returns a redacted summary of the currently selected ICE pair, or
+    /// `None` until ICE has nominated a pair.
+    pub async fn selected_ice_route(&self) -> Option<SelectedIceRoute> {
+        selected_ice_route(&self.pc).await
+    }
+
     /// Starts the viewer side. `on_frame` is the present callback: it
     /// receives every decoded picture (owned pixels). The callback must
     /// never block — drop stale frames instead of queuing. Never carries
@@ -2353,12 +3829,25 @@ impl NativeViewer {
         on_audio: Option<Arc<dyn Fn(&[f32]) + Send + Sync>>,
         compact: bool,
     ) -> Result<Self, MediaError> {
-        let api = build_api()?;
-        let pc = Arc::new(
-            api.new_peer_connection(rtc_config(ice_servers))
-                .await
-                .map_err(|e| MediaError::Transport(format!("pc: {e}")))?,
-        );
+        Self::start_with_audio_format_route(
+            IceRoutePolicy::central(ice_servers),
+            event_tx,
+            on_frame,
+            on_audio,
+            compact,
+        )
+        .await
+    }
+
+    pub async fn start_with_audio_format_route(
+        route: IceRoutePolicy,
+        event_tx: mpsc::UnboundedSender<MediaEvent>,
+        on_frame: Arc<dyn Fn(PresentedFrame) + Send + Sync>,
+        on_audio: Option<Arc<dyn Fn(&[f32]) + Send + Sync>>,
+        compact: bool,
+    ) -> Result<Self, MediaError> {
+        let built = build_api(&route)?;
+        let (pc, guarded) = new_guarded_pc(&built.api, &route, built.guarded).await?;
         // Shared redacted ICE census (see publisher side).
         let census = Arc::new(std::sync::Mutex::new(CandidateCensus::default()));
         wire_ice_events(&pc, &event_tx, &census);
@@ -2392,10 +3881,17 @@ impl NativeViewer {
         Ok(Self {
             pc,
             stopped: Arc::new(AtomicBool::new(false)),
+            route,
+            guarded,
+            gamepad_channels: None,
+            gamepad_attach_started: false,
+            negotiation_started: AtomicBool::new(false),
         })
     }
 
     pub async fn set_remote_offer(&self, sdp: &str) -> Result<String, MediaError> {
+        self.negotiation_started.store(true, Ordering::Release);
+        check_private_description(&self.route, sdp)?;
         let offer = RTCSessionDescription::offer(sdp.to_owned())
             .map_err(|e| MediaError::Transport(format!("parse offer: {e}")))?;
         self.pc
@@ -2421,15 +3917,34 @@ impl NativeViewer {
     }
 
     pub async fn add_remote_candidate(&self, candidate: &str) -> Result<(), MediaError> {
-        add_ice_candidate_all_mlines(&self.pc, candidate).await
+        add_private_remote_candidate(&self.pc, &self.route, candidate).await
     }
 
-    /// Bounded idempotent stop. Never wedges.
+    /// Bounded idempotent stop: flag, timed PC close, then guarded transport
+    /// teardown (mux, then guard). Never wedges; no retained worker.
+    ///
+    /// Cancellation-safe like the publisher side: revoke synchronously on
+    /// entry, then run the teardown in a detached task that always finishes —
+    /// a cancelled `stop()` cannot strand the mux, and a retry observes the
+    /// flag and returns while teardown completes independently.
     pub async fn stop(&mut self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.pc.close()).await;
+        // Synchronously revoke the guarded transport on entry, before any
+        // await: waiters unblock and sends fail even if teardown stalls.
+        if let Some(net) = self.guarded.as_ref() {
+            net.guard.revoke();
+        }
+        let pc = Arc::clone(&self.pc);
+        let guarded = self.guarded.take();
+        let teardown = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), pc.close()).await;
+            if let Some(net) = guarded {
+                net.shutdown().await;
+            }
+        });
+        let _ = teardown.await;
     }
 }
 
@@ -2518,7 +4033,9 @@ impl PresentPacer {
     fn set_interval(&mut self, interval: Duration) {
         // Sane presenter range (1 fps..1000 fps): garbage ts deltas must
         // never schedule a picture minutes out.
-        self.interval = interval.max(Duration::from_millis(1)).min(Duration::from_secs(1));
+        self.interval = interval
+            .max(Duration::from_millis(1))
+            .min(Duration::from_secs(1));
     }
 
     /// Fold one arrival-delta sample into the smoothed clock. The first
@@ -2526,7 +4043,9 @@ impl PresentPacer {
     /// Later samples move the EWMA by [`INTERVAL_SMOOTHING_ALPHA`]. Callers pre-filter deltas
     /// (see `rtp_frame_interval`: 0 and >1s never reach here).
     fn observe_interval(&mut self, sample: Duration) {
-        let sample = sample.max(Duration::from_millis(1)).min(Duration::from_secs(1));
+        let sample = sample
+            .max(Duration::from_millis(1))
+            .min(Duration::from_secs(1));
         // RTP's 90kHz clock and microsecond rounding must not classify a
         // normal 60->30fps switch (33333 vs 2*16666us) as a gap.
         let gap_threshold = 2 * self.interval + Duration::from_millis(1);
@@ -2545,7 +4064,9 @@ impl PresentPacer {
                 _ => 1,
             };
             self.slow_candidate = Some((sample, count));
-            if count < 3 { return; }
+            if count < 3 {
+                return;
+            }
             self.interval = sample;
             self.observed = true;
             self.slow_candidate = None;
@@ -2619,12 +4140,18 @@ impl PresentPacer {
             self.dropped += 1;
         }
         match self.queue.front() {
-            Some((_, due, _)) if *due <= now => self.queue.pop_front().map(|(picture, due, ready)| {
-                if self.queue.is_empty() && now.saturating_duration_since(due) >= self.interval {
-                    self.last_due = Some(now);
-                }
-                (picture, due.saturating_duration_since(ready).as_micros() as u64)
-            }),
+            Some((_, due, _)) if *due <= now => {
+                self.queue.pop_front().map(|(picture, due, ready)| {
+                    if self.queue.is_empty() && now.saturating_duration_since(due) >= self.interval
+                    {
+                        self.last_due = Some(now);
+                    }
+                    (
+                        picture,
+                        due.saturating_duration_since(ready).as_micros() as u64,
+                    )
+                })
+            }
             _ => None,
         }
     }
@@ -2645,7 +4172,9 @@ impl PresentPacer {
         tokio::pin!(future);
         loop {
             self.drain_due(emit);
-            let Some(due) = self.next_due() else { return future.await; };
+            let Some(due) = self.next_due() else {
+                return future.await;
+            };
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(due.into()) => {},
@@ -2656,7 +4185,12 @@ impl PresentPacer {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum DecodeDelivery { Queued, PresentationDrop, Pending, RequestKeyframe }
+enum DecodeDelivery {
+    Queued,
+    PresentationDrop,
+    Pending,
+    RequestKeyframe,
+}
 
 /// Only a failure before presentation can request an IDR. Keeping the whole
 /// decision here lets regression tests exercise the same policy as read_loop.
@@ -2669,8 +4203,11 @@ fn deliver_decoded(
 ) -> DecodeDelivery {
     match decoded {
         Ok(Some(picture)) => {
-            if pacer.push(picture, now) { DecodeDelivery::Queued }
-            else { DecodeDelivery::PresentationDrop }
+            if pacer.push(picture, now) {
+                DecodeDelivery::Queued
+            } else {
+                DecodeDelivery::PresentationDrop
+            }
         }
         Err(_) => DecodeDelivery::RequestKeyframe,
         Ok(None) if waiting_for_keyframe || !has_decoded => DecodeDelivery::RequestKeyframe,
@@ -2678,10 +4215,7 @@ fn deliver_decoded(
     }
 }
 
-async fn audio_read_loop(
-    track: Arc<TrackRemote>,
-    on_audio: Arc<dyn Fn(&[f32]) + Send + Sync>,
-) {
+async fn audio_read_loop(track: Arc<TrackRemote>, on_audio: Arc<dyn Fn(&[f32]) + Send + Sync>) {
     let Ok(mut decoder) = opus::Decoder::new(48_000, opus::Channels::Stereo) else {
         return;
     };
@@ -2737,7 +4271,11 @@ impl VideoAssembly {
             return None;
         }
         self.unit.extend_from_slice(bytes);
-        if marker { self.take() } else { None }
+        if marker {
+            self.take()
+        } else {
+            None
+        }
     }
 
     fn recycle(&mut self, mut bytes: Vec<u8>) {
@@ -2767,16 +4305,26 @@ async fn read_loop(
         let mut decoder = H264Decoder::new_auto();
         move |(unit, measure): (Vec<u8>, bool)| {
             let mut measurements = DecodeMeasurements::default();
-            let cpu_start = measure.then(|| THREAD_CPU_CLOCK.get().and_then(|clock| clock())).flatten();
+            let cpu_start = measure
+                .then(|| THREAD_CPU_CLOCK.get().and_then(|clock| clock()))
+                .flatten();
             let picture = match decoder.as_mut() {
-                Ok(decoder) => decoder.decode_measured(&unit, compact, measure.then_some(&mut measurements)),
+                Ok(decoder) => {
+                    decoder.decode_measured(&unit, compact, measure.then_some(&mut measurements))
+                }
                 Err(error) => Err(MediaError::Codec(error.to_string())),
             };
-            if let (Some(start), Some(end)) = (cpu_start, cpu_start.and_then(|_| THREAD_CPU_CLOCK.get().and_then(|clock| clock()))) {
+            if let (Some(start), Some(end)) = (
+                cpu_start,
+                cpu_start.and_then(|_| THREAD_CPU_CLOCK.get().and_then(|clock| clock())),
+            ) {
                 measurements.cpu_work_us = end.saturating_sub(start);
                 measurements.cpu_samples = 1;
             }
-            measurements.request_keyframe = decoder.as_ref().map(|decoder| decoder.waiting_for_keyframe()).unwrap_or(false);
+            measurements.request_keyframe = decoder
+                .as_ref()
+                .map(|decoder| decoder.waiting_for_keyframe())
+                .unwrap_or(false);
             (unit, picture, measurements)
         }
     }) {
@@ -2802,7 +4350,13 @@ async fn read_loop(
     let mut emit = |picture: DecodedPicture, hold_us: u64| {
         // Scheduled retention only (due - ready): excludes decode wait,
         // IPC, draw and ack. Disjoint from dispatch/present work below.
-        pacer_hold_trace.record_cost(TraceSample { frames: 1, ..Default::default() }, hold_us);
+        pacer_hold_trace.record_cost(
+            TraceSample {
+                frames: 1,
+                ..Default::default()
+            },
+            hold_us,
+        );
         let frame = picture.stats;
         stats.frames_decoded += 1;
         if frame.is_keyframe {
@@ -2814,7 +4368,13 @@ async fn read_loop(
         let _ = event_tx.send(MediaEvent::VideoFrame { non_black, motion });
         let started = dispatch_trace.start();
         on_frame(picture.frame);
-        dispatch_trace.record(TraceSample { frames: 1, ..Default::default() }, started);
+        dispatch_trace.record(
+            TraceSample {
+                frames: 1,
+                ..Default::default()
+            },
+            started,
+        );
         if stats.frames_decoded % 30 == 0 {
             let mut snapshot = stats.clone();
             snapshot.census = census_snapshot(census);
@@ -2829,17 +4389,27 @@ async fn read_loop(
         };
         {
             let ts = packet.header.timestamp;
-            rtp_trace.record(TraceSample { frames: 1, bytes: packet.payload.len() as u64, ..Default::default() }, None);
+            rtp_trace.record(
+                TraceSample {
+                    frames: 1,
+                    bytes: packet.payload.len() as u64,
+                    ..Default::default()
+                },
+                None,
+            );
             let previous = assembly.begin(ts);
             let current = match depacketizer.depacketize(&packet.payload) {
                 Ok(bytes) => assembly.append(&bytes, packet.header.marker),
                 Err(_) => {
                     let sent = maybe_send_pli(pc, &mut last_pli, packet.header.ssrc).await;
-                    decode_trace.record(TraceSample {
-                        pli_sent: sent as u64,
-                        pli_suppressed: (!sent) as u64,
-                        ..Default::default()
-                    }, None);
+                    decode_trace.record(
+                        TraceSample {
+                            pli_sent: sent as u64,
+                            pli_suppressed: (!sent) as u64,
+                            ..Default::default()
+                        },
+                        None,
+                    );
                     None
                 }
             };
@@ -2849,11 +4419,14 @@ async fn read_loop(
                     // presentation backwards in time. Count it in the existing
                     // decode `dropped` sample; the PLI path already asked for
                     // (or will ask for) the IDR that replaces it.
-                    decode_trace.record(TraceSample {
-                        dropped: 1,
-                        bytes: unit.len() as u64,
-                        ..Default::default()
-                    }, None);
+                    decode_trace.record(
+                        TraceSample {
+                            dropped: 1,
+                            bytes: unit.len() as u64,
+                            ..Default::default()
+                        },
+                        None,
+                    );
                 } else {
                     // Presenter rhythm follows a smoothed sender clock, not the
                     // raw arrival jitter: consecutive AU timestamps feed the
@@ -2865,9 +4438,15 @@ async fn read_loop(
                     }
                     last_au_ts = Some(completed_ts);
                     let started = decode_trace.start();
-                    let (returned_unit, decoded, measurements) = match pacer.wait(decoder.run((unit, started.is_some())), &mut emit).await {
+                    let (returned_unit, decoded, measurements) = match pacer
+                        .wait(decoder.run((unit, started.is_some())), &mut emit)
+                        .await
+                    {
                         Ok(result) => result,
-                        Err(error) => { let _ = event_tx.send(MediaEvent::Error(error.into())); return; }
+                        Err(error) => {
+                            let _ = event_tx.send(MediaEvent::Error(error.into()));
+                            return;
+                        }
                     };
                     unit = returned_unit;
                     if let Err(error) = &decoded {
@@ -2875,31 +4454,58 @@ async fn read_loop(
                     }
                     let picture = decoded.as_ref().ok().and_then(|p| p.as_ref());
                     if started.is_some() {
-                        codec_trace.record_cost(TraceSample { frames: picture.is_some() as u64, ..Default::default() }, measurements.codec_us);
-                        convert_trace.record_cost(TraceSample { frames: picture.is_some() as u64,
-                            bytes: picture.map(|p| p.frame.data.len() as u64).unwrap_or(0), ..Default::default() }, measurements.convert_us);
+                        codec_trace.record_cost(
+                            TraceSample {
+                                frames: picture.is_some() as u64,
+                                ..Default::default()
+                            },
+                            measurements.codec_us,
+                        );
+                        convert_trace.record_cost(
+                            TraceSample {
+                                frames: picture.is_some() as u64,
+                                bytes: picture.map(|p| p.frame.data.len() as u64).unwrap_or(0),
+                                ..Default::default()
+                            },
+                            measurements.convert_us,
+                        );
                     }
-                    decode_trace.record(TraceSample {
-                        frames: picture.is_some() as u64, dropped: picture.is_none() as u64,
-                        cpu_work_us: measurements.cpu_work_us, cpu_samples: measurements.cpu_samples,
-                        max_cpu_work_us: measurements.cpu_work_us,
-                        bytes: unit.len() as u64,
-                        width: picture.map(|p| p.frame.w as u32).unwrap_or(0),
-                        height: picture.map(|p| p.frame.h as u32).unwrap_or(0),
-                        keyframes: picture.map(|p| p.stats.is_keyframe as u64).unwrap_or(0),
-                        ..Default::default()
-                    }, started);
+                    decode_trace.record(
+                        TraceSample {
+                            frames: picture.is_some() as u64,
+                            dropped: picture.is_none() as u64,
+                            cpu_work_us: measurements.cpu_work_us,
+                            cpu_samples: measurements.cpu_samples,
+                            max_cpu_work_us: measurements.cpu_work_us,
+                            bytes: unit.len() as u64,
+                            width: picture.map(|p| p.frame.w as u32).unwrap_or(0),
+                            height: picture.map(|p| p.frame.h as u32).unwrap_or(0),
+                            keyframes: picture.map(|p| p.stats.is_keyframe as u64).unwrap_or(0),
+                            ..Default::default()
+                        },
+                        started,
+                    );
                     let produced_picture = picture.is_some();
-                    let delivery = deliver_decoded(&mut pacer, decoded, measurements.request_keyframe,
-                        last_decoded_ts.is_some(), Instant::now());
-                    if produced_picture { last_decoded_ts = Some(completed_ts); }
+                    let delivery = deliver_decoded(
+                        &mut pacer,
+                        decoded,
+                        measurements.request_keyframe,
+                        last_decoded_ts.is_some(),
+                        Instant::now(),
+                    );
+                    if produced_picture {
+                        last_decoded_ts = Some(completed_ts);
+                    }
                     if delivery == DecodeDelivery::RequestKeyframe {
                         let sent = maybe_send_pli(pc, &mut last_pli, packet.header.ssrc).await;
-                        decode_trace.record(TraceSample {
-                            pli_sent: sent as u64,
-                            pli_suppressed: (!sent) as u64,
-                            ..Default::default()
-                        }, None);
+                        decode_trace.record(
+                            TraceSample {
+                                pli_sent: sent as u64,
+                                pli_suppressed: (!sent) as u64,
+                                ..Default::default()
+                            },
+                            None,
+                        );
                     }
                 } // end non-stale branch
                 assembly.recycle(unit);
@@ -2908,7 +4514,13 @@ async fn read_loop(
         pacer.drain_due(&mut emit);
         let dropped = pacer.dropped() - reported_pacer_drops;
         if dropped != 0 {
-            decode_trace.record(TraceSample { dropped, ..Default::default() }, None);
+            decode_trace.record(
+                TraceSample {
+                    dropped,
+                    ..Default::default()
+                },
+                None,
+            );
             reported_pacer_drops = pacer.dropped();
         }
     }
@@ -2996,6 +4608,68 @@ fn wire_ice_events(
 mod tests {
     use super::*;
 
+    include!("media/gamepad_link_tests.rs");
+
+    #[test]
+    fn private_ipv4_policy_has_no_servers_and_validates_candidates_strictly() {
+        let route = IceRoutePolicy::PrivateIpv4 {
+            local_ip: Ipv4Addr::new(127, 0, 0, 1),
+        };
+        assert!(rtc_config(&route).ice_servers.is_empty());
+        let candidate = "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host";
+        assert_eq!(
+            validate_private_candidate(candidate, Some(Ipv4Addr::LOCALHOST)),
+            Ok(Ipv4Addr::LOCALHOST)
+        );
+        assert!(validate_private_candidate(candidate, Some(Ipv4Addr::new(10, 0, 0, 2))).is_err());
+        assert!(
+            validate_private_candidate("candidate:1 1 tcp 1 127.0.0.1 5000 typ host", None)
+                .is_err()
+        );
+        assert!(
+            validate_private_candidate("candidate:1 1 udp 1 127.0.0.1 0 typ host", None).is_err()
+        );
+        assert!(
+            validate_private_candidate("candidate:1 1 udp 1 host.local 5000 typ host", None)
+                .is_err()
+        );
+        assert!(
+            validate_private_candidate("candidate:1 1 udp 1 127.0.0.1 5000 typ srflx", None)
+                .is_err()
+        );
+        assert!(validate_private_candidate(
+            "candidate:1 1 udp 1 127.0.0.1 5000 typ host raddr 10.0.0.2 rport 9",
+            None
+        )
+        .is_err());
+        assert!(validate_private_description(
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+            Some(Ipv4Addr::LOCALHOST)
+        )
+        .is_ok());
+        assert!(validate_private_description("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 1 127.0.0.1 5000 typ host\r\n", Some(Ipv4Addr::LOCALHOST)).is_err());
+        assert!(validate_private_description("v=0\r\n", Some(Ipv4Addr::LOCALHOST)).is_ok());
+
+        let generated = RTCIceCandidate {
+            stats_id: "test".into(),
+            foundation: "f1".into(),
+            priority: 2_122_260_223,
+            address: "127.0.0.1".into(),
+            protocol: webrtc::ice_transport::ice_protocol::RTCIceProtocol::Udp,
+            port: 5001,
+            typ: webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType::Host,
+            component: 1,
+            ..Default::default()
+        }
+        .to_json()
+        .unwrap()
+        .candidate;
+        assert!(
+            validate_private_candidate(&generated, Some(Ipv4Addr::LOCALHOST)).is_ok(),
+            "{generated}"
+        );
+    }
+
     #[tokio::test]
     async fn frame_slot_reservation_never_replaces_queued_unit() {
         let slot = FrameSlot::default();
@@ -3017,38 +4691,77 @@ mod tests {
         let (_reconfig, configs) = std::sync::mpsc::channel();
         let output = slot.clone();
         let stopped = stop.clone();
-        let handle = std::thread::spawn(move || encode_loop(
-            VideoSource::SyntheticBall, profile, EngineKind::Software, &stopped, &output,
-            &Arc::new(std::sync::Mutex::new(None)), &Arc::new(std::sync::Mutex::new(CandidateCensus::default())),
-            &events, &configs, &AtomicBool::new(false),
-        ));
+        let handle = std::thread::spawn(move || {
+            encode_loop(
+                VideoSource::SyntheticBall,
+                profile,
+                EngineKind::Software,
+                &stopped,
+                &output,
+                &Arc::new(std::sync::Mutex::new(None)),
+                &Arc::new(std::sync::Mutex::new(CandidateCensus::default())),
+                &events,
+                &configs,
+                &AtomicBool::new(false),
+            )
+        });
         let mut reference = VideoEncoder::new(&profile, 320, 180, EngineKind::Software).unwrap();
         let mut decoder = H264Decoder::new().unwrap();
         let result = async {
             for n in 0..12 {
-                if n == 3 { tokio::time::sleep(Duration::from_millis(150)).await; }
-                let (unit, _) = tokio::time::timeout(Duration::from_secs(2), slot.take()).await.map_err(|_| "sender stalled")?;
-                let expected = reference.encode_frame(&synthetic_frame(320, 180, n)).unwrap().unwrap();
-                if unit != expected { return Err("encoded reference was skipped while output stalled"); }
-                if decoder.decode(&unit).unwrap().is_none() { return Err("picture failed to decode"); }
+                if n == 3 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                let (unit, _) = tokio::time::timeout(Duration::from_secs(2), slot.take())
+                    .await
+                    .map_err(|_| "sender stalled")?;
+                let expected = reference
+                    .encode_frame(&synthetic_frame(320, 180, n))
+                    .unwrap()
+                    .unwrap();
+                if unit != expected {
+                    return Err("encoded reference was skipped while output stalled");
+                }
+                if decoder.decode(&unit).unwrap().is_none() {
+                    return Err("picture failed to decode");
+                }
             }
             Ok(())
-        }.await;
+        }
+        .await;
         stop.store(true, Ordering::Release);
         slot.poison();
         handle.join().unwrap();
         assert_eq!(result, Ok(()));
-        assert!(!slot.wait_for_capacity(&AtomicBool::new(false)), "closed source cannot restart");
-        assert!(!slot.publish(vec![1], Duration::ZERO), "closed source rejects late publish");
+        assert!(
+            !slot.wait_for_capacity(&AtomicBool::new(false)),
+            "closed source cannot restart"
+        );
+        assert!(
+            !slot.publish(vec![1], Duration::ZERO),
+            "closed source rejects late publish"
+        );
     }
 
     #[test]
     fn matching_scale_and_encoder_view_borrow_pixels() {
-        let frame = I420Frame { w: 4, h: 2, data: (0..12).collect() };
+        let frame = I420Frame {
+            w: 4,
+            h: 2,
+            data: (0..12).collect(),
+        };
         let scaled = scale_frame(&frame, 4, 2);
-        assert_eq!(scaled.data.as_ptr(), frame.data.as_ptr(), "identity scaling copies pixels");
+        assert_eq!(
+            scaled.data.as_ptr(),
+            frame.data.as_ptr(),
+            "identity scaling copies pixels"
+        );
         let yuv = frame.yuv_buffer();
-        assert_eq!(yuv.y().as_ptr(), frame.data.as_ptr(), "encoder input copies pixels");
+        assert_eq!(
+            yuv.y().as_ptr(),
+            frame.data.as_ptr(),
+            "encoder input copies pixels"
+        );
         assert_eq!(yuv.u(), &[8, 9]);
         assert_eq!(yuv.v(), &[10, 11]);
         let small = scale_frame(&frame, 2, 2);
@@ -3057,22 +4770,41 @@ mod tests {
 
     #[test]
     fn resized_frames_reuse_scratch_without_stale_pixels() {
-        let mut scratch = I420Frame { w: 0, h: 0, data: Vec::new() };
-        let frame = I420Frame { w: 4, h: 2, data: (0..12).collect() };
+        let mut scratch = I420Frame {
+            w: 0,
+            h: 0,
+            data: Vec::new(),
+        };
+        let frame = I420Frame {
+            w: 4,
+            h: 2,
+            data: (0..12).collect(),
+        };
         let first = scale_frame_reusing(&frame, 2, 2, &mut scratch);
         assert_eq!(first.data, [0, 2, 4, 6, 8, 10]);
         let allocation = first.data.as_ptr();
-        let next = I420Frame { w: 4, h: 2, data: vec![42; 12] };
+        let next = I420Frame {
+            w: 4,
+            h: 2,
+            data: vec![42; 12],
+        };
         let second = scale_frame_reusing(&next, 2, 2, &mut scratch);
         assert_eq!(second.data, [42; 6]);
         assert_eq!(second.data.as_ptr(), allocation);
-        assert_eq!(scale_frame_reusing(&next, 4, 2, &mut scratch).data.as_ptr(), next.data.as_ptr());
+        assert_eq!(
+            scale_frame_reusing(&next, 4, 2, &mut scratch).data.as_ptr(),
+            next.data.as_ptr()
+        );
     }
 
     #[test]
     fn idle_source_timeout_does_not_invent_black() {
         assert!(cpu_holdover_on_timeout(None).is_none());
-        let last = I420Frame { w: 2, h: 2, data: vec![40; 6] };
+        let last = I420Frame {
+            w: 2,
+            h: 2,
+            data: vec![40; 6],
+        };
         let held = cpu_holdover_on_timeout(Some(&last)).unwrap();
         assert_eq!(held.data.as_ptr(), last.data.as_ptr());
         assert_ne!(held.data[..4], I420Frame::black(2, 2).data[..4]);
@@ -3128,7 +4860,9 @@ mod tests {
             .expect("test runtime");
         let mut units = 0;
         for n in 0..3 {
-            ext_tx.send(ExternalFrame::Cpu(gray(128, 96, 16 + n * 20))).unwrap();
+            ext_tx
+                .send(ExternalFrame::Cpu(gray(128, 96, 16 + n * 20)))
+                .unwrap();
             let got = rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(10), slot.take()).await
             });
@@ -3139,7 +4873,7 @@ mod tests {
         }
         assert_eq!(units, 3);
         drop(ext_tx); // source gone: loop must end by itself, bounded
-        // Loop exits on disconnect (bounded by the pacing tick + timeout).
+                      // Loop exits on disconnect (bounded by the pacing tick + timeout).
         handle.join().expect("encode loop thread");
         let mut saw_gone = false;
         while let Ok(event) = event_rx.try_recv() {
@@ -3203,7 +4937,9 @@ mod tests {
         let mut decoded_dims = None;
         let mut decoder = H264Decoder::new().expect("decoder");
         for take in 0..10 {
-            ext_tx.send(ExternalFrame::Cpu(gray(2000, 1000, 16 + take as u8))).unwrap();
+            ext_tx
+                .send(ExternalFrame::Cpu(gray(2000, 1000, 16 + take as u8)))
+                .unwrap();
             let got = rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(15), slot.take()).await
             });
@@ -3218,7 +4954,11 @@ mod tests {
         drop(ext_tx);
         stop.store(true, Ordering::Release);
         handle.join().expect("encode loop thread");
-        assert_eq!(decoded_dims, Some((1920, 960)), "software fit still caps output");
+        assert_eq!(
+            decoded_dims,
+            Some((1920, 960)),
+            "software fit still caps output"
+        );
         let mut bumps = 0u32;
         let mut keyframes = 0u32;
         while let Ok(event) = event_rx.try_recv() {
@@ -3228,7 +4968,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(bumps, 0, "steady oversize frames must not bump the generation");
+        assert_eq!(
+            bumps, 0,
+            "steady oversize frames must not bump the generation"
+        );
         assert!(keyframes <= 3, "no per-frame IDR storm (saw {keyframes})");
     }
 
@@ -3282,7 +5025,9 @@ mod tests {
             .build()
             .expect("test runtime");
         for take in 0..8 {
-            ext_tx.send(ExternalFrame::Cpu(gray(5120, 1440, 16 + take as u8))).unwrap();
+            ext_tx
+                .send(ExternalFrame::Cpu(gray(5120, 1440, 16 + take as u8)))
+                .unwrap();
             let got = rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(20), slot.take()).await
             });
@@ -3300,10 +5045,19 @@ mod tests {
                 }
             }
         }
-        assert_eq!(bumps, 0, "auto loop must converge without per-frame rebuilds");
-        let backend = backend_probe.lock().expect("backend cell").unwrap_or("none");
+        assert_eq!(
+            bumps, 0,
+            "auto loop must converge without per-frame rebuilds"
+        );
+        let backend = backend_probe
+            .lock()
+            .expect("backend cell")
+            .unwrap_or("none");
         if probe_hardware().is_ok() {
-            assert_ne!(backend, "openh264", "hardware must carry the 5120-wide share");
+            assert_ne!(
+                backend, "openh264",
+                "hardware must carry the 5120-wide share"
+            );
         }
     }
 
@@ -3332,8 +5086,13 @@ mod tests {
         use webrtc::rtp::packetizer::Payloader;
         let mut encoder = H264Encoder::new(Quality::P720).unwrap();
         let encoded = encoder.encode(&synthetic_frame(1280, 720, 0)).unwrap();
-        let packets = H264Payloader::default().payload(500, &Bytes::from(encoded)).unwrap();
-        assert!(packets.len() > 2, "exercise fragmented IDR and parameter sets");
+        let packets = H264Payloader::default()
+            .payload(500, &Bytes::from(encoded))
+            .unwrap();
+        assert!(
+            packets.len() > 2,
+            "exercise fragmented IDR and parameter sets"
+        );
         let mut depacketizer = H264Packet::default();
         let mut assembly = VideoAssembly::default();
         let mut picture = None;
@@ -3341,16 +5100,27 @@ mod tests {
             assert!(assembly.begin(9000).is_none());
             let bytes = depacketizer.depacketize(payload).unwrap();
             let completed = assembly.append(&bytes, i + 1 == packets.len());
-            if i + 1 < packets.len() { assert!(completed.is_none()); }
-            if completed.is_some() { picture = completed; }
+            if i + 1 < packets.len() {
+                assert!(completed.is_none());
+            }
+            if completed.is_some() {
+                picture = completed;
+            }
         }
-        let (timestamp, bytes) = picture.expect("last RTP packet must release the picture while the source is idle");
+        let (timestamp, bytes) =
+            picture.expect("last RTP packet must release the picture while the source is idle");
         assert_eq!(timestamp, 9000);
         assert!(assembly.begin(9000).is_none());
-        assert!(assembly.append(&bytes, true).is_none(), "duplicate marker cannot replay a picture");
+        assert!(
+            assembly.append(&bytes, true).is_none(),
+            "duplicate marker cannot replay a picture"
+        );
         let picture = H264Decoder::new().unwrap().decode(&bytes).unwrap().unwrap();
         assert_eq!((picture.frame.w, picture.frame.h), (1280, 720));
-        assert!(assembly.begin(12000).is_none(), "marked picture cannot replay on rollover");
+        assert!(
+            assembly.begin(12000).is_none(),
+            "marked picture cannot replay on rollover"
+        );
     }
 
     #[test]
@@ -3360,7 +5130,10 @@ mod tests {
         assert!(assembly.append(&[1, 2, 3], false).is_none());
         assert!(assembly.begin(u32::MAX - 100).is_none());
         assert!(assembly.append(&[4, 5], false).is_none());
-        assert_eq!(assembly.begin(200), Some((u32::MAX - 100, vec![1, 2, 3, 4, 5])));
+        assert_eq!(
+            assembly.begin(200),
+            Some((u32::MAX - 100, vec![1, 2, 3, 4, 5]))
+        );
         assert!(assembly.begin(300).is_none());
     }
 
@@ -3368,9 +5141,16 @@ mod tests {
     fn compact_viewer_does_not_expand_decoded_pixels_to_rgba() {
         let mut encoder = H264Encoder::new(Quality::P720).unwrap();
         let encoded = encoder.encode(&synthetic_frame(1280, 720, 0)).unwrap();
-        let picture = H264Decoder::new().unwrap().decode_for_present(&encoded, true).unwrap().unwrap();
-        assert_eq!(picture.frame.data.len(), 1280 * 720 * 3 / 2,
-            "compact presentation must transport YUV, not an RGBA expansion");
+        let picture = H264Decoder::new()
+            .unwrap()
+            .decode_for_present(&encoded, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            picture.frame.data.len(),
+            1280 * 720 * 3 / 2,
+            "compact presentation must transport YUV, not an RGBA expansion"
+        );
     }
 
     #[test]
@@ -3460,22 +5240,45 @@ mod tests {
         // RTP wrap (~13h at 90kHz) must not nuke the stream: just-wrapped
         // timestamps are newer, just-about-to-wrap are older.
         assert!(!au_is_stale(Some(u32::MAX), 5), "post-wrap passes");
-        assert!(au_is_stale(Some(5), u32::MAX - 5), "pre-wrap straggler drops");
+        assert!(
+            au_is_stale(Some(5), u32::MAX - 5),
+            "pre-wrap straggler drops"
+        );
     }
 
     fn pacer_picture(id: u8) -> DecodedPicture {
         DecodedPicture {
-            stats: DecodedStats { w: 2, h: 2, luma_mean: f64::from(id), is_keyframe: false },
-            frame: PresentedFrame { w: 2, h: 2, data: vec![id], format: PixelFormat::I420 },
+            stats: DecodedStats {
+                w: 2,
+                h: 2,
+                luma_mean: f64::from(id),
+                is_keyframe: false,
+            },
+            frame: PresentedFrame {
+                w: 2,
+                h: 2,
+                data: vec![id],
+                format: PixelFormat::I420,
+            },
         }
     }
 
     #[test]
     fn rtp_frame_interval_maps_clock_ticks() {
         // 90 kHz timestamps → profile rhythm: 1500 ticks is 60 fps.
-        assert_eq!(rtp_frame_interval(0, 1500), Some(Duration::from_micros(16_666)));
-        assert_eq!(rtp_frame_interval(1500, 4500), Some(Duration::from_micros(33_333)));
-        assert_eq!(rtp_frame_interval(7, 7), None, "same timestamp keeps rhythm");
+        assert_eq!(
+            rtp_frame_interval(0, 1500),
+            Some(Duration::from_micros(16_666))
+        );
+        assert_eq!(
+            rtp_frame_interval(1500, 4500),
+            Some(Duration::from_micros(33_333))
+        );
+        assert_eq!(
+            rtp_frame_interval(7, 7),
+            None,
+            "same timestamp keeps rhythm"
+        );
         assert_eq!(rtp_frame_interval(0, 90_001), None, ">1s gap keeps rhythm");
         assert_eq!(
             rtp_frame_interval(u32::MAX - 749, 750),
@@ -3523,7 +5326,11 @@ mod tests {
         assert_eq!(first.frame.data[0], 1);
         assert_eq!(hold_us, 0);
         assert!(pacer.push(pacer_picture(2), t0));
-        assert_eq!(pacer.next_due(), Some(t0 + interval), "second one interval out");
+        assert_eq!(
+            pacer.next_due(),
+            Some(t0 + interval),
+            "second one interval out"
+        );
         assert!(pacer.push(pacer_picture(3), t0));
         assert_eq!(pacer.next_due(), Some(t0 + interval), "front still second");
         assert!(!pacer.push(pacer_picture(4), t0), "past 2 held slots drops");
@@ -3535,8 +5342,14 @@ mod tests {
         assert_eq!(hold_us, 16_666, "one scheduled interval of retention");
         // The third was scheduled two intervals out: the full buffer adds at
         // most 2 intervals (~33.3ms @60fps) of extra latency.
-        assert_eq!(pacer.next_due(), Some(t0 + 2 * interval), "third two intervals out");
-        assert!(pacer.pop_due(t0 + 2 * interval - Duration::from_micros(1)).is_none());
+        assert_eq!(
+            pacer.next_due(),
+            Some(t0 + 2 * interval),
+            "third two intervals out"
+        );
+        assert!(pacer
+            .pop_due(t0 + 2 * interval - Duration::from_micros(1))
+            .is_none());
         let (third, hold_us) = pacer.pop_due(t0 + 2 * interval).expect("third due");
         assert_eq!(third.frame.data[0], 3);
         assert_eq!(hold_us, 33_332, "two scheduled intervals of retention");
@@ -3560,7 +5373,11 @@ mod tests {
         // same-instant arrival after clamping to 1s waits one second.
         pacer.set_interval(Duration::from_secs(10));
         assert!(pacer.push(pacer_picture(3), late));
-        assert_eq!(pacer.next_due(), Some(late + Duration::from_secs(1)), "clamped to 1s");
+        assert_eq!(
+            pacer.next_due(),
+            Some(late + Duration::from_secs(1)),
+            "clamped to 1s"
+        );
         assert!(pacer.pop_due(late).is_none());
         assert!(pacer.pop_due(late + Duration::from_secs(1)).is_some());
     }
@@ -3579,10 +5396,16 @@ mod tests {
         assert!(pacer.pop_due(resumed).is_some());
         pacer.observe_interval(interval);
         pacer.push(pacer_picture(2), resumed + interval);
-        assert!(pacer.pop_due(resumed + interval).is_some(), "pause must not add delay after resuming");
+        assert!(
+            pacer.pop_due(resumed + interval).is_some(),
+            "pause must not add delay after resuming"
+        );
         let mut fresh = PresentPacer::new(DEFAULT_PRESENT_INTERVAL);
         fresh.observe_interval(Duration::from_millis(500));
-        assert_eq!(fresh.interval, DEFAULT_PRESENT_INTERVAL, "even the first delta can be a join pause");
+        assert_eq!(
+            fresh.interval, DEFAULT_PRESENT_INTERVAL,
+            "even the first delta can be a join pause"
+        );
         fresh.observe_interval(interval);
         assert_eq!(fresh.interval, interval);
     }
@@ -3598,7 +5421,10 @@ mod tests {
         pacer.push(pacer_picture(2), t);
         let resumed = t + Duration::from_millis(100);
         let (picture, _) = pacer.pop_due(resumed).unwrap();
-        assert_eq!(picture.frame.data[0], 2, "do not replay stale pictures after a stall");
+        assert_eq!(
+            picture.frame.data[0], 2,
+            "do not replay stale pictures after a stall"
+        );
         assert!(pacer.pop_due(resumed).is_none());
         assert_eq!(pacer.dropped(), 1);
         pacer.push(pacer_picture(3), resumed);
@@ -3614,7 +5440,9 @@ mod tests {
         let mut dec = H264Decoder::new().expect("decoder");
         let mut pacer = PresentPacer::new(Duration::from_micros(33_333));
         let t0 = Instant::now();
-        let unit = enc.encode(&synthetic_frame(1280, 720, 0)).expect("priming IDR");
+        let unit = enc
+            .encode(&synthetic_frame(1280, 720, 0))
+            .expect("priming IDR");
         assert!(contains_idr(&unit), "stream starts on an IDR");
         let picture = dec.decode(&unit).expect("decode").expect("IDR pictures");
         assert!(pacer.push(picture, t0));
@@ -3626,10 +5454,16 @@ mod tests {
         assert!(pacer.push(picture, t0));
         let unit = enc.encode(&synthetic_frame(1280, 720, 2)).expect("delta");
         let picture = dec.decode(&unit).expect("decode").expect("delta pictures");
-        assert_eq!(deliver_decoded(&mut pacer, Ok(Some(picture)), false, true, t0),
-            DecodeDelivery::PresentationDrop, "production overflow policy never requests PLI");
+        assert_eq!(
+            deliver_decoded(&mut pacer, Ok(Some(picture)), false, true, t0),
+            DecodeDelivery::PresentationDrop,
+            "production overflow policy never requests PLI"
+        );
         assert_eq!(pacer.dropped(), 1);
-        assert!(!dec.waiting_for_keyframe(), "post-decode drop arms no recovery");
+        assert!(
+            !dec.waiting_for_keyframe(),
+            "post-decode drop arms no recovery"
+        );
         assert_eq!(dec.backend_name(), "openh264", "no backend switch");
         // The chain continues on deltas alone: no IDR, no PLI needed.
         for n in 3..6 {
@@ -3645,30 +5479,57 @@ mod tests {
     fn decoder_error_after_first_picture_requests_keyframe() {
         let mut pacer = PresentPacer::new(DEFAULT_PRESENT_INTERVAL);
         let now = Instant::now();
-        assert_eq!(deliver_decoded(&mut pacer, Err(MediaError::Codec("injected".into())), false, true, now),
-            DecodeDelivery::RequestKeyframe);
-        assert_eq!(deliver_decoded(&mut pacer, Ok(None), false, true, now), DecodeDelivery::Pending);
-        assert_eq!(deliver_decoded(&mut pacer, Ok(None), true, true, now), DecodeDelivery::RequestKeyframe);
-        assert_eq!(deliver_decoded(&mut pacer, Ok(None), false, false, now), DecodeDelivery::RequestKeyframe);
+        assert_eq!(
+            deliver_decoded(
+                &mut pacer,
+                Err(MediaError::Codec("injected".into())),
+                false,
+                true,
+                now
+            ),
+            DecodeDelivery::RequestKeyframe
+        );
+        assert_eq!(
+            deliver_decoded(&mut pacer, Ok(None), false, true, now),
+            DecodeDelivery::Pending
+        );
+        assert_eq!(
+            deliver_decoded(&mut pacer, Ok(None), true, true, now),
+            DecodeDelivery::RequestKeyframe
+        );
+        assert_eq!(
+            deliver_decoded(&mut pacer, Ok(None), false, false, now),
+            DecodeDelivery::RequestKeyframe
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn present_pacer_releases_while_serial_decoder_is_blocked() {
         let (release, wait) = std::sync::mpsc::channel();
-        let mut worker = crate::worker::SerialWorker::start("pacer-test-decode", move || move |()| {
-            wait.recv_timeout(Duration::from_secs(2)).expect("presentation must run before decode finishes")
-        }).unwrap();
+        let mut worker = crate::worker::SerialWorker::start("pacer-test-decode", move || {
+            move |()| {
+                wait.recv_timeout(Duration::from_secs(2))
+                    .expect("presentation must run before decode finishes")
+            }
+        })
+        .unwrap();
         let mut pacer = PresentPacer::new(Duration::from_millis(16));
         let now = Instant::now();
         pacer.push(pacer_picture(0), now);
         pacer.pop_due(now);
         pacer.push(pacer_picture(1), now);
         let mut presented = 0;
-        let result = tokio::time::timeout(Duration::from_secs(1), pacer.wait(worker.run(()), &mut |picture, _| {
-            assert_eq!(picture.frame.data[0], 1);
-            presented += 1;
-            release.send(42).unwrap();
-        })).await.expect("no dependency on decoder completion").unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            pacer.wait(worker.run(()), &mut |picture, _| {
+                assert_eq!(picture.frame.data[0], 1);
+                presented += 1;
+                release.send(42).unwrap();
+            }),
+        )
+        .await
+        .expect("no dependency on decoder completion")
+        .unwrap();
         assert_eq!(result, 42);
         assert_eq!(presented, 1);
     }
@@ -3678,8 +5539,12 @@ mod tests {
         let mut pacer = PresentPacer::new(Duration::from_micros(16_667));
         pacer.observe_interval(Duration::from_micros(16_667));
         for sample in [33_333, 16_667, 100_000, 16_667] {
-            for _ in 0..80 { pacer.observe_interval(Duration::from_micros(sample)); }
-            assert!(pacer.interval.abs_diff(Duration::from_micros(sample)) < Duration::from_micros(10));
+            for _ in 0..80 {
+                pacer.observe_interval(Duration::from_micros(sample));
+            }
+            assert!(
+                pacer.interval.abs_diff(Duration::from_micros(sample)) < Duration::from_micros(10)
+            );
         }
     }
 
@@ -3689,11 +5554,23 @@ mod tests {
         // later ones move it by alpha (0.125), always clamped 1ms..1s.
         let mut pacer = PresentPacer::new(Duration::from_micros(16_666));
         pacer.observe_interval(Duration::from_micros(33_333));
-        assert_eq!(pacer.interval, Duration::from_micros(33_333), "first sample wins");
+        assert_eq!(
+            pacer.interval,
+            Duration::from_micros(33_333),
+            "first sample wins"
+        );
         pacer.observe_interval(Duration::from_micros(33_333));
-        assert_eq!(pacer.interval, Duration::from_micros(33_333), "steady rate holds");
+        assert_eq!(
+            pacer.interval,
+            Duration::from_micros(33_333),
+            "steady rate holds"
+        );
         pacer.observe_interval(Duration::from_micros(16_666));
-        assert_eq!(pacer.interval, Duration::from_micros(31_250), "one alpha step down");
+        assert_eq!(
+            pacer.interval,
+            Duration::from_micros(31_250),
+            "one alpha step down"
+        );
         pacer.observe_interval(Duration::from_secs(10));
         assert!(pacer.interval <= Duration::from_secs(1), "clamped");
         pacer.observe_interval(Duration::from_micros(0));
@@ -3710,9 +5587,11 @@ mod tests {
         let t0 = Instant::now();
         assert!(pacer.push(pacer_picture(0), t0));
         let mut arrivals = vec![t0];
-        for (k, wobble) in [8_000i64, -8_000, 8_000, -8_000, 8_000, -8_000, 8_000, -8_000]
-            .iter()
-            .enumerate()
+        for (k, wobble) in [
+            8_000i64, -8_000, 8_000, -8_000, 8_000, -8_000, 8_000, -8_000,
+        ]
+        .iter()
+        .enumerate()
         {
             let grid = t0 + Duration::from_micros((k as u64 + 1) * 16_666);
             arrivals.push(if *wobble >= 0 {
@@ -3730,7 +5609,10 @@ mod tests {
                 let (pic, _) = pacer.pop_due(due).expect("due reached");
                 releases.push((pic.frame.data[0], due));
             }
-            assert!(pacer.push(pacer_picture(id as u8), at), "wobble must not overflow");
+            assert!(
+                pacer.push(pacer_picture(id as u8), at),
+                "wobble must not overflow"
+            );
         }
         while let Some(due) = pacer.next_due() {
             let (pic, _) = pacer.pop_due(due).expect("flush");
@@ -3742,11 +5624,15 @@ mod tests {
             assert_eq!(w[1].0, w[0].0 + 1, "order never changes");
         }
         // Input swings wildly, output stays on grid within one slew step.
-        let in_gaps: Vec<i64> = arrivals.windows(2)
+        let in_gaps: Vec<i64> = arrivals
+            .windows(2)
             .map(|w| w[1].duration_since(w[0]).as_micros() as i64)
             .collect();
         let in_spread = in_gaps.iter().max().unwrap() - in_gaps.iter().min().unwrap();
-        assert!(in_spread > 20_000, "test input actually wobbles (spread {in_spread}us)");
+        assert!(
+            in_spread > 20_000,
+            "test input actually wobbles (spread {in_spread}us)"
+        );
         for w in releases.windows(2) {
             let gap = w[1].1.duration_since(w[0].1).as_micros() as i64;
             assert!(
@@ -3767,9 +5653,17 @@ mod tests {
         assert!(pacer.push(pacer_picture(1), t0));
         assert!(pacer.pop_due(t0).is_some());
         // Small lag (5ms): nudged by one slew step, not jumped to now.
-        assert!(pacer.push(pacer_picture(2), t0 + interval + Duration::from_micros(5_000)));
-        assert_eq!(pacer.next_due(), Some(t0 + interval + Duration::from_micros(2_000)));
-        assert!(pacer.pop_due(t0 + interval + Duration::from_micros(5_000)).is_some());
+        assert!(pacer.push(
+            pacer_picture(2),
+            t0 + interval + Duration::from_micros(5_000)
+        ));
+        assert_eq!(
+            pacer.next_due(),
+            Some(t0 + interval + Duration::from_micros(2_000))
+        );
+        assert!(pacer
+            .pop_due(t0 + interval + Duration::from_micros(5_000))
+            .is_some());
         // Big hole on a fresh grid: arrival 100ms late reanchors at once.
         let mut pacer = PresentPacer::new(interval);
         assert!(pacer.push(pacer_picture(1), t0));
@@ -3810,7 +5704,10 @@ mod tests {
                 let (_, _) = pacer.pop_due(due).expect("due reached");
                 releases.push(due);
             }
-            assert!(pacer.push(pacer_picture(k as u8), at), "true rate must not overflow");
+            assert!(
+                pacer.push(pacer_picture(k as u8), at),
+                "true rate must not overflow"
+            );
         }
         while let Some(due) = pacer.next_due() {
             let (_, _) = pacer.pop_due(due).expect("flush");
@@ -3825,8 +5722,14 @@ mod tests {
             );
         }
         let last_arrival = t0 + Duration::from_micros(8 * 33_333);
-        let debt = releases.last().unwrap().saturating_duration_since(last_arrival);
-        assert!(debt <= Duration::from_micros(2 * 33_333), "no accumulated debt ({debt:?})");
+        let debt = releases
+            .last()
+            .unwrap()
+            .saturating_duration_since(last_arrival);
+        assert!(
+            debt <= Duration::from_micros(2 * 33_333),
+            "no accumulated debt ({debt:?})"
+        );
         assert_eq!(pacer.dropped(), 0);
     }
 
@@ -3838,9 +5741,7 @@ mod tests {
         // lands an IDR on the very next unit.
         let mut depacketizer = H264Packet::default();
         assert!(
-            depacketizer
-                .depacketize(&Bytes::from_static(&[]))
-                .is_err(),
+            depacketizer.depacketize(&Bytes::from_static(&[])).is_err(),
             "empty payload is an irrecoverable AU gap"
         );
         let mut last: HashMap<u32, Instant> = HashMap::new();
@@ -3849,7 +5750,9 @@ mod tests {
         assert!(!pli_due(&mut last, 7, now), "burst of gaps still one PLI");
         // Publisher side: stream running, then the PLI-equivalent signal.
         let mut enc = H264Encoder::new(Quality::P720).expect("encoder");
-        let _ = enc.encode(&synthetic_frame(1280, 720, 0)).expect("priming IDR");
+        let _ = enc
+            .encode(&synthetic_frame(1280, 720, 0))
+            .expect("priming IDR");
         enc.force_intra();
         let unit = enc.encode(&synthetic_frame(1280, 720, 1)).expect("encode");
         assert!(contains_idr(&unit), "PLI-equivalent forces an observed IDR");
@@ -3929,21 +5832,44 @@ mod tests {
     async fn shared_encoder_survives_first_viewer_leaving_and_reconfigures() {
         let (p1_tx, p1_rx) = mpsc::unbounded_channel();
         let (p2_tx, p2_rx) = mpsc::unbounded_channel();
-        let p1 = Publisher::start_with_profile(VideoSource::SyntheticBall,
-            QualityProfile::custom(320, 180, 1000, 30).unwrap(), EngineKind::Software, Some(vec![]), p1_tx).await.unwrap();
+        let p1 = Publisher::start_with_profile(
+            VideoSource::SyntheticBall,
+            QualityProfile::custom(320, 180, 1000, 30).unwrap(),
+            EngineKind::Software,
+            Some(vec![]),
+            p1_tx,
+        )
+        .await
+        .unwrap();
         let p2 = p1.fork(Some(vec![]), p2_tx, None).await.unwrap();
-        assert!(Arc::ptr_eq(&p1.shared, &p2.shared), "fork starts no second encoder");
-        let counts: Vec<_> = (0..2).map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0))).collect();
-        let dims: Vec<_> = (0..2).map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0))).collect();
+        assert!(
+            Arc::ptr_eq(&p1.shared, &p2.shared),
+            "fork starts no second encoder"
+        );
+        let counts: Vec<_> = (0..2)
+            .map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .collect();
+        let dims: Vec<_> = (0..2)
+            .map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .collect();
         let mut viewers = Vec::new();
         let mut viewer_rx = Vec::new();
         for i in 0..2 {
             let (tx, rx) = mpsc::unbounded_channel();
-            let count = counts[i].clone(); let dim = dims[i].clone();
-            viewers.push(NativeViewer::start(Some(vec![]), tx, Arc::new(move |frame| {
-                count.fetch_add(1, Ordering::Relaxed);
-                dim.store(((frame.w as u64) << 32) | frame.h as u64, Ordering::Relaxed);
-            })).await.unwrap());
+            let count = counts[i].clone();
+            let dim = dims[i].clone();
+            viewers.push(
+                NativeViewer::start(
+                    Some(vec![]),
+                    tx,
+                    Arc::new(move |frame| {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        dim.store(((frame.w as u64) << 32) | frame.h as u64, Ordering::Relaxed);
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
             viewer_rx.push(rx);
         }
         let mut publishers = [p1, p2];
@@ -3959,33 +5885,52 @@ mod tests {
         while tokio::time::Instant::now() < deadline {
             for i in 0..2 {
                 while let Ok(event) = publisher_rx[i].try_recv() {
-                    if let MediaEvent::IceCandidate { candidate } = event { viewers[i].add_remote_candidate(&candidate).await.unwrap(); }
+                    if let MediaEvent::IceCandidate { candidate } = event {
+                        viewers[i].add_remote_candidate(&candidate).await.unwrap();
+                    }
                 }
                 while let Ok(event) = viewer_rx[i].try_recv() {
-                    if let MediaEvent::IceCandidate { candidate } = event { publishers[i].add_remote_candidate(&candidate).await.unwrap(); }
+                    if let MediaEvent::IceCandidate { candidate } = event {
+                        publishers[i]
+                            .add_remote_candidate(&candidate)
+                            .await
+                            .unwrap();
+                    }
                 }
             }
             if stage == 0 && counts.iter().all(|c| c.load(Ordering::Relaxed) >= 5) {
                 publishers[0].stop().await;
                 viewers[0].stop().await;
                 after_close = counts[1].load(Ordering::Relaxed);
-                publishers[1].reconfigure(QualityProfile::custom(640, 360, 1500, 30).unwrap()).unwrap();
+                publishers[1]
+                    .reconfigure(QualityProfile::custom(640, 360, 1500, 30).unwrap())
+                    .unwrap();
                 stage = 1;
             }
-            if stage == 1 && counts[1].load(Ordering::Relaxed) >= after_close + 5 && dims[1].load(Ordering::Relaxed) == (640u64 << 32) | 360 {
-                stage = 2; break;
+            if stage == 1
+                && counts[1].load(Ordering::Relaxed) >= after_close + 5
+                && dims[1].load(Ordering::Relaxed) == (640u64 << 32) | 360
+            {
+                stage = 2;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        for i in 0..2 { publishers[i].stop().await; viewers[i].stop().await; }
-        assert_eq!(stage, 2, "both viewers must decode, then survivor must follow reconfiguration");
-        assert!(publishers[1].shared.encode_stop.load(Ordering::Acquire), "last viewer stops the shared encoder");
+        for i in 0..2 {
+            publishers[i].stop().await;
+            viewers[i].stop().await;
+        }
+        assert_eq!(
+            stage, 2,
+            "both viewers must decode, then survivor must follow reconfiguration"
+        );
+        assert!(
+            publishers[1].shared.encode_stop.load(Ordering::Acquire),
+            "last viewer stops the shared encoder"
+        );
     }
 
-    async fn rtp_pair(
-        audio: bool,
-        audio_after_video: bool,
-    ) -> (u64, bool, bool, u64) {
+    async fn rtp_pair(audio: bool, audio_after_video: bool) -> (u64, bool, bool, u64) {
         let (pub_tx, mut pub_rx) = mpsc::unbounded_channel::<MediaEvent>();
         let (view_tx, mut view_rx) = mpsc::unbounded_channel::<MediaEvent>();
         let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<EncodedAudioPacket>(4);
@@ -4022,12 +5967,16 @@ mod tests {
         )
         .await
         .expect("publisher");
-        let mut viewer = NativeViewer::start_with_audio(Some(vec![]), view_tx, on_frame, Some(on_audio))
-            .await
-            .expect("viewer");
+        let mut viewer =
+            NativeViewer::start_with_audio(Some(vec![]), view_tx, on_frame, Some(on_audio))
+                .await
+                .expect("viewer");
         let offer = publisher.create_offer().await.expect("offer");
         let answer = viewer.set_remote_offer(&offer).await.expect("answer");
-        publisher.set_remote_answer(&answer).await.expect("set answer");
+        publisher
+            .set_remote_answer(&answer)
+            .await
+            .expect("set answer");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let mut pub_ice = false;
         let mut view_ice = false;
@@ -4159,11 +6108,20 @@ mod tests {
     #[test]
     fn presets_match_spec_ladder() {
         let low = QualityProfile::low();
-        assert_eq!((low.w, low.h, low.bitrate_kbps, low.fps), (854, 480, 800, 15));
+        assert_eq!(
+            (low.w, low.h, low.bitrate_kbps, low.fps),
+            (854, 480, 800, 15)
+        );
         let medium = QualityProfile::medium();
-        assert_eq!((medium.w, medium.h, medium.bitrate_kbps, medium.fps), (1280, 720, 2000, 30));
+        assert_eq!(
+            (medium.w, medium.h, medium.bitrate_kbps, medium.fps),
+            (1280, 720, 2000, 30)
+        );
         let high = QualityProfile::high();
-        assert_eq!((high.w, high.h, high.bitrate_kbps, high.fps), (1920, 1080, 10_000, 60));
+        assert_eq!(
+            (high.w, high.h, high.bitrate_kbps, high.fps),
+            (1920, 1080, 10_000, 60)
+        );
         for preset in [low, medium, high] {
             preset.validate().expect("presets are valid");
         }
@@ -4228,7 +6186,11 @@ mod tests {
         if probe_hardware().is_ok() {
             assert_eq!(dims, (4096, 1152));
             assert_eq!(enc.dims(), (4096, 1152));
-            assert_ne!(enc.backend_name(), "openh264", "hardware must win at 4096x1152");
+            assert_ne!(
+                enc.backend_name(),
+                "openh264",
+                "hardware must win at 4096x1152"
+            );
         } else {
             assert_eq!(dims, (1920, 540));
             assert_eq!(enc.backend_name(), "openh264");
@@ -4249,7 +6211,10 @@ mod tests {
                 pictures += 1;
             }
         }
-        assert!(pictures >= 1, "software still emits after fitting 5120x1440");
+        assert!(
+            pictures >= 1,
+            "software still emits after fitting 5120x1440"
+        );
     }
 
     #[test]
@@ -4268,7 +6233,10 @@ mod tests {
         );
         assert_eq!(
             QualityProfile::custom(640, MAX_DIM + 1, 1000, 30).unwrap_err(),
-            QualityError::InvalidDimensions { w: 640, h: MAX_DIM + 1 }
+            QualityError::InvalidDimensions {
+                w: 640,
+                h: MAX_DIM + 1
+            }
         );
         assert_eq!(
             QualityProfile::custom(640, 360, 99, 30).unwrap_err(),
@@ -4312,7 +6280,10 @@ mod tests {
         let cap = QualityProfile::high();
         assert_eq!(encode_target_for_frame(800, 600, &cap), (800, 600));
         let fitted = cap.normalized_dims(3440, 1440);
-        assert_eq!(encode_target_for_frame(3440, 1440, &cap), (fitted.0 as usize, fitted.1 as usize));
+        assert_eq!(
+            encode_target_for_frame(3440, 1440, &cap),
+            (fitted.0 as usize, fitted.1 as usize)
+        );
         assert!(fitted.0 <= 1920 && fitted.1 <= 1080);
         let native = QualityProfile::custom(MAX_DIM, MAX_DIM, 10_000, 60).unwrap();
         assert_eq!(encode_target_for_frame(3440, 1440, &native), (3440, 1440));
@@ -4322,9 +6293,18 @@ mod tests {
 
     #[test]
     fn pacing_and_keyframe_cadence_follow_fps() {
-        assert_eq!(QualityProfile::low().frame_duration(), Duration::from_micros(1_000_000 / 15));
-        assert_eq!(QualityProfile::medium().frame_duration(), Duration::from_micros(1_000_000 / 30));
-        assert_eq!(QualityProfile::high().frame_duration(), Duration::from_micros(1_000_000 / 60));
+        assert_eq!(
+            QualityProfile::low().frame_duration(),
+            Duration::from_micros(1_000_000 / 15)
+        );
+        assert_eq!(
+            QualityProfile::medium().frame_duration(),
+            Duration::from_micros(1_000_000 / 30)
+        );
+        assert_eq!(
+            QualityProfile::high().frame_duration(),
+            Duration::from_micros(1_000_000 / 60)
+        );
         assert_eq!(QualityProfile::low().keyframe_interval_frames(), 30);
         assert_eq!(QualityProfile::medium().keyframe_interval_frames(), 60);
         // floor of 2 frames keeps tiny fps sane.
@@ -4345,26 +6325,38 @@ mod tests {
         // Reconfig without re-signaling: the viewer keeps ONE decoder and
         // picks the new SPS up mid-stream (new dims out, no reset).
         let mut dec = H264Decoder::new().expect("decoder");
-        let mut enc_a =
-            H264Encoder::new_with_profile(&QualityProfile::custom(640, 360, 2000, 30).unwrap(), 640, 360)
-                .expect("encoder A");
+        let mut enc_a = H264Encoder::new_with_profile(
+            &QualityProfile::custom(640, 360, 2000, 30).unwrap(),
+            640,
+            360,
+        )
+        .expect("encoder A");
         for n in 0..5 {
-            let unit = enc_a.encode(&synthetic_frame(640, 360, n)).expect("encode A");
+            let unit = enc_a
+                .encode(&synthetic_frame(640, 360, n))
+                .expect("encode A");
             let picture = dec.decode(&unit).expect("decode A").expect("picture A");
             assert_eq!((picture.frame.w, picture.frame.h), (640, 360));
         }
         // New generation, new dims: first unit carries fresh SPS/PPS + IDR.
-        let mut enc_b =
-            H264Encoder::new_with_profile(&QualityProfile::custom(480, 270, 1000, 15).unwrap(), 480, 270)
-                .expect("encoder B");
-        let first_b = enc_b.encode(&synthetic_frame(480, 270, 0)).expect("encode B");
+        let mut enc_b = H264Encoder::new_with_profile(
+            &QualityProfile::custom(480, 270, 1000, 15).unwrap(),
+            480,
+            270,
+        )
+        .expect("encoder B");
+        let first_b = enc_b
+            .encode(&synthetic_frame(480, 270, 0))
+            .expect("encode B");
         assert!(contains_idr(&first_b), "reconfig lands on an IDR");
         let picture = dec.decode(&first_b).expect("decode B").expect("picture B");
         assert_eq!((picture.frame.w, picture.frame.h), (480, 270));
         assert_eq!(picture.frame.data.len(), 480 * 270 * 4);
         // Stream continues at the new size.
         for n in 1..5 {
-            let unit = enc_b.encode(&synthetic_frame(480, 270, n)).expect("encode B");
+            let unit = enc_b
+                .encode(&synthetic_frame(480, 270, n))
+                .expect("encode B");
             let picture = dec.decode(&unit).expect("decode B").expect("picture B");
             assert_eq!((picture.frame.w, picture.frame.h), (480, 270));
         }
@@ -4379,7 +6371,11 @@ mod tests {
         let auto = H264Decoder::new_auto().expect("auto never fails while software builds");
         #[cfg(target_os = "windows")]
         if crate::mfdec::probe_hardware().is_ok() {
-            assert_ne!(auto.backend_name(), "openh264", "hardware must win where probed");
+            assert_ne!(
+                auto.backend_name(),
+                "openh264",
+                "hardware must win where probed"
+            );
             return;
         }
         assert_eq!(auto.backend_name(), "openh264");
@@ -4452,11 +6448,22 @@ mod tests {
         let _ = dec.decode(&garbage);
         let profile = QualityProfile::custom(320, 240, 500, 15).expect("profile");
         let mut enc = H264Encoder::new_with_profile(&profile, 320, 240).expect("encoder");
-        let frame = I420Frame { w: 320, h: 240, data: vec![128u8; 320 * 240 * 3 / 2] };
+        let frame = I420Frame {
+            w: 320,
+            h: 240,
+            data: vec![128u8; 320 * 240 * 3 / 2],
+        };
         let unit = enc.encode(&frame).expect("encode");
-        let picture = dec.decode(&unit).expect("decode").expect("picture after fault");
+        let picture = dec
+            .decode(&unit)
+            .expect("decode")
+            .expect("picture after fault");
         assert_eq!((picture.frame.w, picture.frame.h), (320, 240));
-        assert_eq!(dec.backend_name(), "openh264", "faulted hardware stays software");
+        assert_eq!(
+            dec.backend_name(),
+            "openh264",
+            "faulted hardware stays software"
+        );
     }
 
     #[test]
@@ -4569,7 +6576,10 @@ mod tests {
             match tokio::time::timeout(remaining, event_rx.recv()).await {
                 Ok(Some(MediaEvent::Keyframe)) => saw_join_idr = true,
                 Ok(Some(MediaEvent::Stats(stats))) => {
-                    assert_eq!(stats.generation, 0, "join IDR must not bump quality generation");
+                    assert_eq!(
+                        stats.generation, 0,
+                        "join IDR must not bump quality generation"
+                    );
                 }
                 Ok(Some(MediaEvent::Error(detail))) => panic!("encode failed: {detail}"),
                 Ok(_) => {}
@@ -4577,7 +6587,10 @@ mod tests {
             }
         }
         publisher.stop().await;
-        assert!(saw_join_idr, "request_keyframe lands an IDR without reconfig");
+        assert!(
+            saw_join_idr,
+            "request_keyframe lands an IDR without reconfig"
+        );
     }
 
     #[tokio::test]
@@ -4611,7 +6624,12 @@ mod tests {
         }
         assert!(saw_live_idr, "stream alive before reconfig");
         // Invalid profiles fail typed BEFORE touching the live encoder.
-        let bad = QualityProfile { w: 640, h: 360, bitrate_kbps: 50, fps: 15 };
+        let bad = QualityProfile {
+            w: 640,
+            h: 360,
+            bitrate_kbps: 50,
+            fps: 15,
+        };
         assert!(
             matches!(publisher.reconfigure(bad), Err(MediaError::Codec(_))),
             "validate-first rejects bad profiles"
@@ -4748,7 +6766,10 @@ mod tests {
     /// Real IOSurface-backed pixel buffer with no capture involved:
     /// allocating buffers needs no TCC (only SCK capture does).
     #[cfg(target_os = "macos")]
-    fn mock_hw_buffer(w: usize, h: usize) -> objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer> {
+    fn mock_hw_buffer(
+        w: usize,
+        h: usize,
+    ) -> objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer> {
         use objc2_core_video::{kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferCreate};
         let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
         // SAFETY: out-pointer valid; None allocator/attributes are allowed.
@@ -4779,12 +6800,12 @@ mod tests {
             return;
         }
         unsafe {
-            drop(
-                objc2_core_foundation::CFRetained::<objc2_core_video::CVPixelBuffer>::from_raw(
-                    std::ptr::NonNull::new(ptr as *mut objc2_core_video::CVPixelBuffer)
-                        .expect("non-null"),
-                ),
-            );
+            drop(objc2_core_foundation::CFRetained::<
+                objc2_core_video::CVPixelBuffer,
+            >::from_raw(
+                std::ptr::NonNull::new(ptr as *mut objc2_core_video::CVPixelBuffer)
+                    .expect("non-null"),
+            ));
         }
     }
 
@@ -4809,8 +6830,7 @@ mod tests {
         let _guard = HW_ENV_LOCK.lock().expect("hw lock");
         std::env::remove_var("GOLIVE_DISABLE_HW");
         let pixel = mock_hw_buffer(640, 360);
-        let mut enc = crate::vt::VtEncoder::new(640, 360, 2_000_000, 30, true)
-            .expect("hw session");
+        let mut enc = crate::vt::VtEncoder::new(640, 360, 2_000_000, 30, true).expect("hw session");
         let unit = enc
             .encode_cv_pixel_buffer(pixel)
             .expect("submit")
@@ -4880,46 +6900,67 @@ mod native_decoder_recovery_tests {
     use golive_platform::decode::{Nv12Picture, VideoDecoder};
     struct FailingDecoder;
     impl VideoDecoder for FailingDecoder {
-        fn decode(&mut self, _: &[u8]) -> Result<Option<Nv12Picture>, String> { Err("injected driver failure".into()) }
-        fn parameter_sets(&self) -> Vec<u8> { Vec::new() }
+        fn decode(&mut self, _: &[u8]) -> Result<Option<Nv12Picture>, String> {
+            Err("injected driver failure".into())
+        }
+        fn parameter_sets(&self) -> Vec<u8> {
+            Vec::new()
+        }
     }
     #[test]
     fn hardware_failure_waits_for_idr_before_software_deltas() {
-        let profile = QualityProfile { w: 320, h: 180, fps: 60, bitrate_kbps: 600 };
+        let profile = QualityProfile {
+            w: 320,
+            h: 180,
+            fps: 60,
+            bitrate_kbps: 600,
+        };
         let mut encoder = H264Encoder::new_with_profile(&profile, 320, 180).unwrap();
-        let frame = synthetic_frame(320,180,0);
+        let frame = synthetic_frame(320, 180, 0);
         let idr = encoder.encode(&frame).unwrap();
         assert!(contains_idr(&idr));
-        let delta = encoder.encode(&synthetic_frame(320,180,1)).unwrap();
+        let delta = encoder.encode(&synthetic_frame(320, 180, 1)).unwrap();
         assert!(!contains_idr(&delta));
         let mut decoder = H264Decoder::Native(Box::new(FailingDecoder));
-        assert!(decoder.decode_for_present(&delta,true).unwrap().is_none());
+        assert!(decoder.decode_for_present(&delta, true).unwrap().is_none());
         assert!(matches!(decoder, H264Decoder::RecoveringSoftware { .. }));
-        assert!(decoder.waiting_for_keyframe(), "mid-stream recovery must request a fresh IDR");
-        assert!(decoder.decode_for_present(&delta,true).unwrap().is_none());
-        let recovered = decoder.decode_for_present(&idr,true).unwrap().unwrap();
-        assert_eq!((recovered.frame.w,recovered.frame.h), (320,180));
+        assert!(
+            decoder.waiting_for_keyframe(),
+            "mid-stream recovery must request a fresh IDR"
+        );
+        assert!(decoder.decode_for_present(&delta, true).unwrap().is_none());
+        let recovered = decoder.decode_for_present(&idr, true).unwrap().unwrap();
+        assert_eq!((recovered.frame.w, recovered.frame.h), (320, 180));
         assert_eq!(decoder.backend_name(), "openh264");
-        assert!(decoder.decode_for_present(&delta,true).unwrap().is_some());
+        assert!(decoder.decode_for_present(&delta, true).unwrap().is_some());
     }
     #[test]
     fn recovery_reuses_valid_parameter_sets_for_an_idr_without_headers() {
         struct CachedFailure(Vec<u8>);
         impl VideoDecoder for CachedFailure {
-            fn decode(&mut self, _: &[u8]) -> Result<Option<Nv12Picture>, String> { Err("injected".into()) }
-            fn parameter_sets(&self) -> Vec<u8> { self.0.clone() }
+            fn decode(&mut self, _: &[u8]) -> Result<Option<Nv12Picture>, String> {
+                Err("injected".into())
+            }
+            fn parameter_sets(&self) -> Vec<u8> {
+                self.0.clone()
+            }
         }
         let mut encoder = H264Encoder::new(Quality::P720).unwrap();
-        let unit = encoder.encode(&synthetic_frame(1280,720,0)).unwrap();
-        let mut headers = Vec::new(); let mut idr = Vec::new();
+        let unit = encoder.encode(&synthetic_frame(1280, 720, 0)).unwrap();
+        let mut headers = Vec::new();
+        let mut idr = Vec::new();
         for range in annexb_nals(&unit) {
             let nal = &unit[range];
-            if matches!(nal_type(nal), Some(7 | 8)) { headers.extend_from_slice(nal); }
-            else { idr.extend_from_slice(nal); }
+            if matches!(nal_type(nal), Some(7 | 8)) {
+                headers.extend_from_slice(nal);
+            } else {
+                idr.extend_from_slice(nal);
+            }
         }
-        assert!(!headers.is_empty()); assert!(contains_idr(&idr));
+        assert!(!headers.is_empty());
+        assert!(contains_idr(&idr));
         let mut decoder = H264Decoder::Native(Box::new(CachedFailure(headers)));
-        assert!(decoder.decode_for_present(&idr,true).unwrap().is_some());
+        assert!(decoder.decode_for_present(&idr, true).unwrap().is_some());
         assert_eq!(decoder.backend_name(), "openh264");
     }
     #[test]
@@ -4927,22 +6968,425 @@ mod native_decoder_recovery_tests {
         struct InvalidOutput;
         impl VideoDecoder for InvalidOutput {
             fn decode(&mut self, _: &[u8]) -> Result<Option<Nv12Picture>, String> {
-                Ok(Some(Nv12Picture { width: 320, height: 180, data: vec![0] }))
+                Ok(Some(Nv12Picture {
+                    width: 320,
+                    height: 180,
+                    data: vec![0],
+                }))
             }
-            fn parameter_sets(&self) -> Vec<u8> { Vec::new() }
+            fn parameter_sets(&self) -> Vec<u8> {
+                Vec::new()
+            }
         }
         let mut encoder = H264Encoder::new(Quality::P720).unwrap();
-        let idr = encoder.encode(&synthetic_frame(1280,720,0)).unwrap();
+        let idr = encoder.encode(&synthetic_frame(1280, 720, 0)).unwrap();
         let mut decoder = H264Decoder::Native(Box::new(InvalidOutput));
-        assert!(decoder.decode_for_present(&idr,true).unwrap().is_some());
+        assert!(decoder.decode_for_present(&idr, true).unwrap().is_some());
         assert_eq!(decoder.backend_name(), "openh264");
     }
     #[test]
     fn hardware_failure_on_idr_recovers_in_the_same_call() {
         let mut encoder = H264Encoder::new(Quality::P720).unwrap();
-        let idr = encoder.encode(&synthetic_frame(1280,720,0)).unwrap();
+        let idr = encoder.encode(&synthetic_frame(1280, 720, 0)).unwrap();
         let mut decoder = H264Decoder::Native(Box::new(FailingDecoder));
-        assert!(decoder.decode_for_present(&idr,true).unwrap().is_some());
+        assert!(decoder.decode_for_present(&idr, true).unwrap().is_some());
         assert_eq!(decoder.backend_name(), "openh264");
+    }
+}
+
+/// Stage 0 PyroWave seam: guarded loopback over the PRODUCTION factory +
+/// guarded route + trickle gates (not a parallel API build).
+///
+/// Composition proof, not another generic loopback: both ends go through
+/// [`build_api_with_codec`] (same settings/IP-filter/mux wiring as the app
+/// path), [`new_guarded_pc`] + [`GuardedSetup`] ownership, candidate-free SDP
+/// gates ([`check_private_description`]) and exact-port trickle
+/// ([`add_private_remote_candidate`] over [`validate_private_candidate`]).
+/// Teardown closes the PCs and the guarded transports; guards end closed.
+#[cfg(test)]
+mod pyrowave_stage0_tests {
+    use super::*;
+    use crate::pyrowave_rtc::{
+        codec_capability, NativeFrame, PyrowaveReceiver, PyrowaveTrack, PAYLOAD_TYPE_PYROWAVE,
+    };
+    use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+
+    const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+    fn adopted_guards() -> (Arc<GuardedUdp>, Arc<GuardedUdp>) {
+        let host_sock =
+            std::net::UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("host bind");
+        let view_sock =
+            std::net::UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("viewer bind");
+        let host_guard = Arc::new(GuardedUdp::from_std(host_sock).expect("host guard"));
+        let view_guard = Arc::new(GuardedUdp::from_std(view_sock).expect("viewer guard"));
+        let host_addr = host_guard.local_ipv4().expect("host addr");
+        let view_addr = view_guard.local_ipv4().expect("viewer addr");
+        host_guard
+            .bind_peer_ip(*view_addr.ip())
+            .expect("bind viewer ip");
+        view_guard
+            .bind_peer_ip(*host_addr.ip())
+            .expect("bind host ip");
+        assert_eq!(host_guard.expected_ip(), Some(LOOPBACK));
+        assert_eq!(view_guard.expected_ip(), Some(LOOPBACK));
+        assert_eq!(host_guard.authorized_port_count(), 0);
+        assert_eq!(view_guard.authorized_port_count(), 0);
+        (host_guard, view_guard)
+    }
+
+    fn assert_guarded_host_candidate(candidate: &str) {
+        assert!(
+            candidate.contains("typ host"),
+            "private path is host-only, got redacted mismatch"
+        );
+        assert!(
+            candidate.contains("127.0.0.1"),
+            "loopback fixture must stay on 127.0.0.1"
+        );
+        assert!(
+            !candidate.contains("srflx")
+                && !candidate.contains("relay")
+                && !candidate.contains("prflx"),
+            "no STUN-derived candidates on the guarded path"
+        );
+        validate_private_candidate(candidate, Some(LOOPBACK))
+            .expect("exchanged candidate must pass the private grammar");
+    }
+
+    fn wire_candidate_tx(pc: &RTCPeerConnection, tx: mpsc::UnboundedSender<String>) {
+        pc.on_ice_candidate(Box::new(move |candidate: Option<RTCIceCandidate>| {
+            let tx = tx.clone();
+            let outgoing = candidate.and_then(|candidate| candidate.to_json().ok());
+            Box::pin(async move {
+                if let Some(init) = outgoing {
+                    let _ = tx.send(init.candidate);
+                }
+            })
+        }));
+    }
+
+    #[test]
+    fn codec_selection_defaults_to_h264() {
+        assert_eq!(VideoCodec::default(), VideoCodec::H264);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_factory_offer_stays_h264_only() {
+        // Default path regression: the untouched factory still negotiates
+        // Constrained Baseline (42e01f) and never the private MIME.
+        let (host_guard, view_guard) = adopted_guards();
+        let host_route = IceRoutePolicy::guarded_udp4(host_guard.clone()).expect("host route");
+        let view_route = IceRoutePolicy::guarded_udp4(view_guard.clone()).expect("viewer route");
+        assert!(rtc_config(&host_route).ice_servers.is_empty());
+        let built_host = build_api(&host_route).expect("default host api");
+        let built_view = build_api(&view_route).expect("default viewer api");
+        let (host_pc, host_guarded) =
+            new_guarded_pc(&built_host.api, &host_route, built_host.guarded)
+                .await
+                .expect("host pc");
+        let host_setup = GuardedSetup::new(host_guarded);
+        let (view_pc, view_guarded) =
+            new_guarded_pc(&built_view.api, &view_route, built_view.guarded)
+                .await
+                .expect("viewer pc");
+        let view_setup = GuardedSetup::new(view_guarded);
+        let host_track = Arc::new(TrackLocalStaticSample::new(
+            video_codec(),
+            "video".to_owned(),
+            "golive".to_owned(),
+        ));
+        host_pc.add_track(host_track).await.expect("host track");
+        let offer = host_pc.create_offer(None).await.expect("offer");
+        let offer_sdp = offer.sdp.clone();
+        host_pc
+            .set_local_description(offer)
+            .await
+            .expect("host local");
+        check_private_description(&view_route, &offer_sdp).expect("candidate-free offer");
+        view_pc
+            .set_remote_description(RTCSessionDescription::offer(offer_sdp.clone()).expect("offer"))
+            .await
+            .expect("viewer remote");
+        let answer = view_pc.create_answer(None).await.expect("answer");
+        let answer_sdp = answer.sdp.clone();
+        view_pc
+            .set_local_description(answer)
+            .await
+            .expect("viewer local");
+        assert!(
+            offer_sdp.contains("42e01f"),
+            "default factory still offers Constrained Baseline"
+        );
+        assert!(
+            !offer_sdp.contains("x-godrinking-pyrowave"),
+            "default factory never offers the private MIME"
+        );
+        assert!(
+            answer_sdp.contains("42e01f"),
+            "default viewer still answers Constrained Baseline"
+        );
+        assert!(
+            !answer_sdp.contains("x-godrinking-pyrowave"),
+            "default viewer never answers the private MIME"
+        );
+        let host_net = host_setup.adopt();
+        let view_net = view_setup.adopt();
+        host_pc.close().await.expect("host close");
+        view_pc.close().await.expect("viewer close");
+        if let Some(net) = host_net {
+            net.shutdown().await;
+        }
+        if let Some(net) = view_net {
+            net.shutdown().await;
+        }
+        assert!(host_guard.is_closed());
+        assert!(view_guard.is_closed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pyrowave_guarded_loopback_transports_native_fixture() {
+        // Positive: Pyrowave-only selection over the guarded route negotiates
+        // the private MIME and moves one >MTU native packet fixture exactly.
+        let (host_guard, view_guard) = adopted_guards();
+        let host_route = IceRoutePolicy::guarded_udp4(host_guard.clone()).expect("host route");
+        let view_route = IceRoutePolicy::guarded_udp4(view_guard.clone()).expect("viewer route");
+        // No public ICE on the guarded route: zero servers either side.
+        assert!(rtc_config(&host_route).ice_servers.is_empty());
+        assert!(rtc_config(&view_route).ice_servers.is_empty());
+        let built_host = build_api_with_codec(&host_route, VideoCodec::Pyrowave).expect("host api");
+        let built_view =
+            build_api_with_codec(&view_route, VideoCodec::Pyrowave).expect("viewer api");
+        let (host_pc, host_guarded) =
+            new_guarded_pc(&built_host.api, &host_route, built_host.guarded)
+                .await
+                .expect("host pc");
+        let host_setup = GuardedSetup::new(host_guarded);
+        let (view_pc, view_guarded) =
+            new_guarded_pc(&built_view.api, &view_route, built_view.guarded)
+                .await
+                .expect("viewer pc");
+        let view_setup = GuardedSetup::new(view_guarded);
+        let (host_cand_tx, mut host_cand_rx) = mpsc::unbounded_channel::<String>();
+        let (view_cand_tx, mut view_cand_rx) = mpsc::unbounded_channel::<String>();
+        wire_candidate_tx(&host_pc, host_cand_tx);
+        wire_candidate_tx(&view_pc, view_cand_tx);
+        let local_track = Arc::new(TrackLocalStaticRTP::new(
+            codec_capability(),
+            "pyrowave-native".into(),
+            "pyrowave-stream".into(),
+        ));
+        host_pc
+            .add_track(local_track.clone())
+            .await
+            .expect("pyrowave track");
+        let (frame_tx, frame_rx) = tokio::sync::watch::channel::<Option<Arc<NativeFrame>>>(None);
+        let receiver = Arc::new(tokio::sync::Mutex::new(
+            PyrowaveReceiver::new(PAYLOAD_TYPE_PYROWAVE).expect("receiver"),
+        ));
+        let callback_receiver = Arc::clone(&receiver);
+        view_pc.on_track(Box::new(move |track, _, _| {
+            let receiver = Arc::clone(&callback_receiver);
+            let tx = frame_tx.clone();
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    while let Ok((packet, _)) = track.read_rtp().await {
+                        let mut receiver = receiver.lock().await;
+                        if let Ok(Some(frame)) =
+                            receiver.push_rtp(&packet, std::time::Instant::now())
+                        {
+                            tx.send_replace(Some(frame));
+                        }
+                    }
+                });
+            })
+        }));
+        // Candidate-free SDP exchange through the private gates.
+        let offer = host_pc.create_offer(None).await.expect("offer");
+        let offer_sdp = offer.sdp.clone();
+        host_pc
+            .set_local_description(offer)
+            .await
+            .expect("host local");
+        assert!(
+            offer_sdp.contains("x-godrinking-pyrowave/90000"),
+            "proto selection negotiates the private MIME"
+        );
+        assert!(
+            !offer_sdp.contains("42e01f"),
+            "proto selection carries no H264 line"
+        );
+        check_private_description(&view_route, &offer_sdp).expect("candidate-free offer");
+        view_pc
+            .set_remote_description(RTCSessionDescription::offer(offer_sdp).expect("offer"))
+            .await
+            .expect("viewer remote");
+        let answer = view_pc.create_answer(None).await.expect("answer");
+        let answer_sdp = answer.sdp.clone();
+        view_pc
+            .set_local_description(answer)
+            .await
+            .expect("viewer local");
+        assert!(
+            answer_sdp.contains("x-godrinking-pyrowave/90000"),
+            "proto answer keeps the private MIME"
+        );
+        check_private_description(&host_route, &answer_sdp).expect("candidate-free answer");
+        host_pc
+            .set_remote_description(RTCSessionDescription::answer(answer_sdp).expect("answer"))
+            .await
+            .expect("host remote");
+        // Validated trickle both ways until ICE connects (exact bytes owned
+        // by add_private_remote_candidate: grammar + peer pin + exact-port
+        // authorize only after the PC accepts the candidate).
+        let ice_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            while let Ok(candidate) = host_cand_rx.try_recv() {
+                assert_guarded_host_candidate(&candidate);
+                add_private_remote_candidate(&view_pc, &view_route, &candidate)
+                    .await
+                    .expect("viewer ingest");
+            }
+            while let Ok(candidate) = view_cand_rx.try_recv() {
+                assert_guarded_host_candidate(&candidate);
+                add_private_remote_candidate(&host_pc, &host_route, &candidate)
+                    .await
+                    .expect("host ingest");
+            }
+            let host_done = matches!(
+                host_pc.ice_connection_state(),
+                RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+            );
+            let view_done = matches!(
+                view_pc.ice_connection_state(),
+                RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+            );
+            if host_done && view_done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < ice_deadline,
+                "ICE never connected over guarded loopback"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Dynamic authorization: exactly one validated port per side.
+        assert_eq!(host_guard.authorized_port_count(), 1);
+        assert_eq!(view_guard.authorized_port_count(), 1);
+        let host_net = host_setup.adopt();
+        let view_net = view_setup.adopt();
+        // Real RTP: one >MTU native packet fixture reassembles exactly.
+        let sender = PyrowaveTrack::new(local_track);
+        let fixture = vec![0x5A; 2_500];
+        let packets: [&[u8]; 1] = [&fixture];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match sender.write_frame(90_000, 3_000, &packets).await {
+                    Ok(count) => {
+                        assert!(count > 1, "over-MTU fixture must fragment");
+                        break;
+                    }
+                    Err(crate::pyrowave_rtc::Error::RtpWrite) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("RTP send failed: {error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("frame sent");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if frame_rx.borrow().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("frame received");
+        let received = frame_rx.borrow().as_ref().unwrap().clone();
+        assert_eq!(received.timestamp, 90_000);
+        assert_eq!(received.packets, vec![fixture]);
+        assert!(receiver.lock().await.latest().is_some());
+        host_pc.close().await.expect("host close");
+        view_pc.close().await.expect("viewer close");
+        if let Some(net) = host_net {
+            net.shutdown().await;
+        }
+        if let Some(net) = view_net {
+            net.shutdown().await;
+        }
+        assert!(host_guard.is_closed());
+        assert!(view_guard.is_closed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h264_only_rejects_pyrowave_offer() {
+        // Negative: an H264-only (default) PC cannot negotiate the private
+        // MIME — the proto offer is refused or answered without it.
+        let (host_guard, view_guard) = adopted_guards();
+        let host_route = IceRoutePolicy::guarded_udp4(host_guard.clone()).expect("host route");
+        let view_route = IceRoutePolicy::guarded_udp4(view_guard.clone()).expect("viewer route");
+        let built_host =
+            build_api_with_codec(&host_route, VideoCodec::Pyrowave).expect("proto host api");
+        let (host_pc, host_guarded) =
+            new_guarded_pc(&built_host.api, &host_route, built_host.guarded)
+                .await
+                .expect("host pc");
+        let host_setup = GuardedSetup::new(host_guarded);
+        let built_view = build_api(&view_route).expect("default viewer api");
+        let (view_pc, view_guarded) =
+            new_guarded_pc(&built_view.api, &view_route, built_view.guarded)
+                .await
+                .expect("viewer pc");
+        let view_setup = GuardedSetup::new(view_guarded);
+        let local_track = Arc::new(TrackLocalStaticRTP::new(
+            codec_capability(),
+            "pyrowave-native".into(),
+            "pyrowave-stream".into(),
+        ));
+        host_pc.add_track(local_track).await.expect("proto track");
+        let offer = host_pc.create_offer(None).await.expect("proto offer");
+        let offer_sdp = offer.sdp.clone();
+        host_pc
+            .set_local_description(offer)
+            .await
+            .expect("host local");
+        assert!(offer_sdp.contains("x-godrinking-pyrowave"));
+        check_private_description(&view_route, &offer_sdp).expect("candidate-free offer");
+        let remote = RTCSessionDescription::offer(offer_sdp).expect("offer");
+        let set_remote = view_pc.set_remote_description(remote).await;
+        if let Err(e) = set_remote {
+            // Refused at ingest: the H264-only selection has no proto codec.
+            let detail = e.to_string();
+            assert!(!detail.is_empty(), "rejection carries a typed signal");
+        } else {
+            let answer = view_pc.create_answer(None).await.expect("answer");
+            assert!(
+                !answer.sdp.contains("x-godrinking-pyrowave"),
+                "H264-only answer must not negotiate the private MIME"
+            );
+            assert!(
+                answer.sdp.contains("m=video 0") || !answer.sdp.contains("m=video"),
+                "unsupported video offer stays rejected, got redacted answer"
+            );
+            view_pc
+                .set_local_description(answer)
+                .await
+                .expect("viewer local");
+        }
+        let host_net = host_setup.adopt();
+        let view_net = view_setup.adopt();
+        host_pc.close().await.expect("host close");
+        view_pc.close().await.expect("viewer close");
+        if let Some(net) = host_net {
+            net.shutdown().await;
+        }
+        if let Some(net) = view_net {
+            net.shutdown().await;
+        }
+        assert!(host_guard.is_closed());
+        assert!(view_guard.is_closed());
     }
 }

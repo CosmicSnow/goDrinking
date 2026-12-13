@@ -94,7 +94,13 @@ pub fn bgra_to_i420(frame: &BgraFrame) -> Result<PlanarYuv, ConvertError> {
             v[i] = clamp8(128 + ((112 * sr - 102 * sg - 10 * sb + 512) >> 10));
         }
     }
-    Ok(PlanarYuv { w: frame.w, h: frame.h, y, u, v })
+    Ok(PlanarYuv {
+        w: frame.w,
+        h: frame.h,
+        y,
+        u,
+        v,
+    })
 }
 
 fn clamp8(value: i32) -> u8 {
@@ -118,7 +124,13 @@ mod tests {
             px[2] = r;
             px[3] = 255;
         }
-        BgraFrame { w, h, stride: (w * 4) as usize, format: PixelFormat::Bgra8888, data }
+        BgraFrame {
+            w,
+            h,
+            stride: (w * 4) as usize,
+            format: PixelFormat::Bgra8888,
+            data,
+        }
     }
 
     fn mean(bytes: &[u8]) -> f64 {
@@ -145,7 +157,11 @@ mod tests {
         assert!((mean(&red.u) - 102.0).abs() <= 3.0, "U={}", mean(&red.u));
         assert!((mean(&red.v) - 240.0).abs() <= 3.0, "V={}", mean(&red.v));
         let green = bgra_to_i420(&solid(4, 4, 0, 255, 0)).unwrap();
-        assert!((mean(&green.y) - 173.0).abs() <= 3.0, "Y={}", mean(&green.y));
+        assert!(
+            (mean(&green.y) - 173.0).abs() <= 3.0,
+            "Y={}",
+            mean(&green.y)
+        );
         let blue = bgra_to_i420(&solid(4, 4, 0, 0, 255)).unwrap();
         assert!((mean(&blue.y) - 32.0).abs() <= 3.0, "Y={}", mean(&blue.y));
         let gray = bgra_to_i420(&solid(4, 4, 128, 128, 128)).unwrap();
@@ -170,7 +186,13 @@ mod tests {
                 data[base + 3] = 255;
             }
         }
-        let frame = BgraFrame { w, h, stride, format: PixelFormat::Bgra8888, data };
+        let frame = BgraFrame {
+            w,
+            h,
+            stride,
+            format: PixelFormat::Bgra8888,
+            data,
+        };
         let yuv = bgra_to_i420(&frame).unwrap();
         // All luma is red (~63); padding 0xAA must not leak in.
         assert!(yuv.y.iter().all(|&v| (v as i32 - 63).abs() <= 3));
@@ -180,19 +202,33 @@ mod tests {
     fn malformed_inputs_rejected() {
         let base = solid(4, 4, 0, 0, 0);
         assert_eq!(
-            bgra_to_i420(&BgraFrame { w: 0, h: 4, ..base.clone() }),
+            bgra_to_i420(&BgraFrame {
+                w: 0,
+                h: 4,
+                ..base.clone()
+            }),
             Err(ConvertError::ZeroSize)
         );
         assert_eq!(
-            bgra_to_i420(&BgraFrame { w: 3, h: 4, ..base.clone() }),
+            bgra_to_i420(&BgraFrame {
+                w: 3,
+                h: 4,
+                ..base.clone()
+            }),
             Err(ConvertError::ZeroSize)
         );
         assert_eq!(
-            bgra_to_i420(&BgraFrame { stride: 8, ..base.clone() }),
+            bgra_to_i420(&BgraFrame {
+                stride: 8,
+                ..base.clone()
+            }),
             Err(ConvertError::StrideTooSmall)
         );
         assert_eq!(
-            bgra_to_i420(&BgraFrame { data: vec![0u8; 8], ..base.clone() }),
+            bgra_to_i420(&BgraFrame {
+                data: vec![0u8; 8],
+                ..base.clone()
+            }),
             Err(ConvertError::BufferTooShort)
         );
     }

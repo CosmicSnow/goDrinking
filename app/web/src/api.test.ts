@@ -42,6 +42,11 @@ import {
   playerAudio,
   playerMuteAll,
   playerPopup,
+  p2pListAddresses,
+  p2pStartHost,
+  p2pJoinGuest,
+  p2pJoinGuestIp,
+  p2pIpJoinAvailable,
 } from "./api";
 
 beforeEach(() => {
@@ -50,6 +55,47 @@ beforeEach(() => {
 });
 
 describe("intents (comando certo, args certos)", () => {
+  it("P2P IP capability accepts only true; errors and legacy false stay unavailable", async () => {
+    mockInvoke.mockResolvedValueOnce(true);
+    await expect(p2pIpJoinAvailable()).resolves.toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith("p2p_ip_join_available");
+    mockInvoke.mockResolvedValueOnce(undefined);
+    await expect(p2pIpJoinAvailable()).resolves.toBe(false);
+    mockInvoke.mockRejectedValueOnce(new Error("unavailable"));
+    await expect(p2pIpJoinAvailable()).resolves.toBe(false);
+  });
+
+  it("IP guest join sends only the additive camelCase contract fields", async () => {
+    mockInvoke.mockResolvedValueOnce("member-ip");
+    await expect(p2pJoinGuestIp("192.0.2.4:4567", "Bia", "dummy-password", "AB12CD34EF56")).resolves.toBe("member-ip");
+    expect(mockInvoke).toHaveBeenCalledWith("p2p_join_guest_ip", {
+      endpoint: "192.0.2.4:4567", nickname: "Bia", password: "dummy-password", shortCode: "AB12CD34EF56",
+    });
+  });
+  it("P2P manual envia interface escolhida, convite opaco e senha separada; rejeições nativas propagam", async () => {
+    const addresses = [{ ip: "10.147.20.8", interface: "ZeroTier", loopback: false }];
+    mockInvoke.mockResolvedValueOnce(addresses);
+    await expect(p2pListAddresses()).resolves.toEqual(addresses);
+    expect(mockInvoke).toHaveBeenLastCalledWith("p2p_list_addresses");
+
+    const info = { room: "Noite", port: 4567, bindIp: addresses[0].ip, wsUrl: "ws://10.147.20.8:4567", addrs: [addresses[0].ip], wsUrls: [], invite: "opaque://invite/abc" };
+    mockInvoke.mockResolvedValueOnce(info);
+    await expect(p2pStartHost("Ana", addresses[0].ip, "Noite", "senha")).resolves.toEqual(info);
+    expect(mockInvoke).toHaveBeenLastCalledWith("p2p_start_host", {
+      nickname: "Ana", bindIp: addresses[0].ip, roomName: "Noite", password: "senha",
+    });
+
+    mockInvoke.mockResolvedValueOnce("member-1");
+    await expect(p2pJoinGuest(info.invite, "Bia", "outra senha")).resolves.toBe("member-1");
+    expect(mockInvoke).toHaveBeenLastCalledWith("p2p_join_guest", {
+      invite: info.invite, nickname: "Bia", password: "outra senha",
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("p2p_join_guest", expect.objectContaining({ hostAddr: expect.anything() }));
+
+    const nativeError = new Error("secure invite unavailable");
+    mockInvoke.mockRejectedValueOnce(nativeError);
+    await expect(p2pJoinGuest(info.invite, "Bia", "outra senha")).rejects.toBe(nativeError);
+  });
   it("create_room leva nickname + password e devolve o código", async () => {
     mockInvoke.mockResolvedValueOnce("ABC123");
     await expect(createRoom("Ana", "segredo")).resolves.toBe("ABC123");
@@ -126,6 +172,17 @@ describe("intents (comando certo, args certos)", () => {
     expect(mockInvoke).toHaveBeenCalledWith("start_share", { source: "movie:/tmp/a.mp4" });
     await stopShare();
     expect(mockInvoke).toHaveBeenCalledWith("stop_share");
+  });
+
+  it("PyroWave leva fonte e perfil anunciado, sem parâmetros de qualidade; H.264 mantém formato", async () => {
+    await startShare("display:screen-a", undefined, "pyrowave", { width: 960, height: 540, fps: 15 });
+    expect(mockInvoke).toHaveBeenCalledWith("start_share", {
+      source: "display:screen-a",
+      codec: "pyrowave",
+      codecProfile: { width: 960, height: 540, fps: 15 },
+    });
+    await startShare("display:screen-a");
+    expect(mockInvoke).toHaveBeenCalledWith("start_share", { source: "display:screen-a" });
   });
 
   it("watch/unwatch endereçam o membro", async () => {

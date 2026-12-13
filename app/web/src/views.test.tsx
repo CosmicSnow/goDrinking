@@ -38,6 +38,8 @@ import {
   stageMembers,
   tileIsLive,
   validateBitrate,
+  isPyrowaveSource,
+  choosePyrowaveProfile,
   validateCode,
   validateCustomDim,
   validateFps,
@@ -46,6 +48,53 @@ import {
   validateSource,
   type QualityPanelProps,
 } from "./views";
+
+describe("PyroWave source selection", () => {
+  it("chooses only an advertised exact profile and prefers 640×360 at 30 fps", () => {
+    const profiles = [
+      { width: 960, height: 540, fps: 15 },
+      { width: 640, height: 360, fps: 30 },
+      { width: 640, height: 360, fps: 15 },
+    ];
+    expect(choosePyrowaveProfile(profiles)).toEqual(profiles[1]);
+    expect(choosePyrowaveProfile(profiles, 640, 15)).toEqual(profiles[2]);
+    expect(choosePyrowaveProfile([{ width: 960, height: 540, fps: 15 }])).toEqual({ width: 960, height: 540, fps: 15 });
+    expect(choosePyrowaveProfile([])).toBeNull();
+  });
+  it("allows only synthetic and identified display/window sources", () => {
+    expect(["synthetic", "display:screen-1", "window:win-2"].every(isPyrowaveSource)).toBe(true);
+    expect(["", "display:", "window:   ", "camera:cam", "movie:/x", "combo:display:x+camera:y"].some(isPyrowaveSource)).toBe(false);
+  });
+});
+
+describe("P2P IP entry visibility", () => {
+  const home = (extra: Record<string, unknown> = {}) => renderToStaticMarkup(createElement(HomeScreen, {
+    password: "", onPassword: noop, code: "", onCode: noop, busy: false, error: null,
+    onCreate: noop, onJoin: noop, connMode: "p2p-direct", p2pInvite: "opaque://unchanged",
+    p2pIpAvailable: false, ...extra,
+  }));
+  it("keeps invite join while showing IP form only for explicit native support", () => {
+    const supported = home({ p2pIpAvailable: true });
+    expect(supported).toContain("Entrar com convite");
+    expect(supported).toContain('id="p2pInvite"');
+    expect(supported).toContain("Entrar por IP");
+    expect(supported).toContain("XXXX-XXXX-XXXX");
+    expect(supported).toContain("diretamente ao criador");
+    expect(home({ p2pIpAvailable: false })).not.toContain("id=\"p2pEndpoint\"");
+    expect(home({ p2pIpAvailable: undefined })).not.toContain("id=\"p2pEndpoint\"");
+    expect(home({ p2pIpAvailable: true, mock: true })).not.toContain("id=\"p2pEndpoint\"");
+  });
+  it("shows the active host's actual endpoint and short code only to the creator", () => {
+    const render = (p2p: Partial<NonNullable<Parameters<typeof RoomScreen>[0]["p2p"]>>, mock = false) =>
+      renderToStaticMarkup(createElement(RoomScreen, roomProps({ p2p: { role: "host", ...p2p }, mock })));
+    const host = render({ bindIp: "192.0.2.4", port: 4567, shortCode: "ABCD-EFGH-IJKL" });
+    expect(host).toContain("192.0.2.4");
+    expect(host).toContain("4567");
+    expect(host).toContain("ABCD-EFGH-IJKL");
+    expect(render({ bindIp: "192.0.2.4", port: 4567, shortCode: "ABCD-EFGH-IJKL", role: "guest" })).not.toContain("ABCD-EFGH-IJKL");
+    expect(render({ bindIp: "192.0.2.4", port: 4567, shortCode: "ABCD-EFGH-IJKL" }, true)).not.toContain("ABCD-EFGH-IJKL");
+  });
+});
 import type { AudioApp, LinkStats, OwnerSnapshot, RoomMember } from "./api";
 
 const noop = (..._args: unknown[]): void => undefined;
@@ -544,6 +593,44 @@ describe("RoomScreen (snapshot → markup, sem inferência)", () => {
     const html = renderToStaticMarkup(createElement(RoomScreen, roomProps()));
     expect((html.match(/data-hook="share-open"/g) ?? []).length).toBe(1);
     expect(html).toContain("Sair da sala");
+  });
+
+  it("renders codec choices with H.264 selected and PyroWave gated by capability, room, source and browser mode", () => {
+    const render = (overrides: Partial<Parameters<typeof RoomScreen>[0]> = {}) =>
+      renderToStaticMarkup(createElement(RoomScreen, roomProps(overrides)));
+    const codecInputs = (html: string) => html.match(/<input[^>]*name="share-codec"[^>]*>/g) ?? [];
+    const initial = render();
+    expect(initial).toContain("<legend>Codec de vídeo</legend>");
+    expect(codecInputs(initial)[0]).toContain("checked");
+    expect(codecInputs(initial)[1]).toContain("disabled");
+    expect(render({ directRoom: true, source: "display:screen-1", videoCaps: { h264: true, pyrowave: true } }))
+      .toContain('name="share-codec"');
+    const enabled = render({ directRoom: true, source: "window:win-1", videoCaps: { h264: true, pyrowave: true } });
+    expect(codecInputs(enabled)[1]).not.toContain("disabled");
+    for (const source of ["camera:cam-1", "movie:/tmp/movie.mp4", "combo:display:1+camera:2"]) {
+      expect(codecInputs(render({ directRoom: true, source, videoCaps: { h264: true, pyrowave: true } }))[1])
+        .toContain("disabled");
+    }
+    expect(codecInputs(render({ directRoom: true, source: "display:1", videoCaps: { h264: true, pyrowave: true }, mock: true }))[1])
+      .toContain("disabled");
+  });
+
+  it("places a valid host invite beside room identity and hides it for ineligible states", () => {
+    const render = (overrides: Partial<Parameters<typeof RoomScreen>[0]> = {}) =>
+      renderToStaticMarkup(createElement(RoomScreen, roomProps(overrides)));
+    const host = render({ p2p: { role: "host", invite: "safe-invite", addrs: [], port: 1 } });
+    expect(host.indexOf("Copiar convite")).toBeGreaterThan(host.indexOf('data-hook="room-presence"'));
+    expect(host).toContain("aria-label=\"Copiar convite seguro da sala\"");
+    expect((host.match(/class="btn ghost small invite-copy-top"/g) ?? []).length).toBe(1);
+    for (const p2p of [
+      { role: "guest" as const, invite: "safe-invite" },
+      { role: "host" as const, invite: "" },
+    ]) {
+      expect(render({ p2p })).not.toContain("Copiar convite");
+    }
+    expect(render({ p2p: { role: "host", invite: "safe-invite" }, mock: true }))
+      .not.toContain("Copiar convite");
+    expect(render()).not.toContain("Copiar convite");
   });
 
   it("watching cai quando o host para de transmitir", () => {

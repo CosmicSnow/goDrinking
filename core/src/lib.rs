@@ -9,9 +9,14 @@
 //! The core emits snapshots and events for future UI layers to poll or
 //! subscribe to — never the reverse.
 
+pub mod gamepad;
 pub mod ids;
 pub mod media;
 pub mod owner;
+pub mod pyrowave_rtc;
+pub mod pyrowave_profile;
+pub mod pyrowave_wire;
+pub mod room_invite;
 pub mod signal;
 pub mod state;
 pub mod trace;

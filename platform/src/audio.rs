@@ -68,7 +68,11 @@ mod tests {
     #[test]
     fn discord_name_and_helper_bundles_all_match() {
         assert!(app_excluded_by_token("Discord", None, "Discord"));
-        assert!(app_excluded_by_token("Discord Helper (Renderer)", None, "Discord"));
+        assert!(app_excluded_by_token(
+            "Discord Helper (Renderer)",
+            None,
+            "Discord"
+        ));
         assert!(app_excluded_by_token(
             "Discord",
             Some("com.hnc.Discord"),

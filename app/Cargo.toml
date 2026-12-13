@@ -1,6 +1,6 @@
 [package]
 name = "golive-app"
-version = "0.7.21"
+version = "0.7.22"
 edition = "2021"
 default-run = "goDrinking"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -12,6 +12,17 @@ crate-type = ["rlib"]
 
 [features]
 video-helper-bin = []
+pyrowave-experimental = ["golive-platform-macos/pyrowave-experimental"]
+# Headless diagnostic gamepad path (host + viewer integration tests only).
+# Off by default; enables no product capability, no OS injection, and no
+# frontend surface. The Windows gamepad lane owns its own feature.
+gamepad-diagnostics = ["dep:async-trait"]
+# Native Windows virtual-gamepad backend (LvH shim, caller-provisioned).
+# Off by default; enables no product capability by itself — the app only
+# touches it after an explicit, consented provision on Windows MSVC, and
+# never activates a device without it. Requires a prebuilt shim (see
+# platform-windows build script); never downloaded or installed by Cargo.
+gamepad-lvh-experimental = ["golive-platform-windows/gamepad-lvh-experimental"]
 
 [[bin]]
 name = "goDrinking"
@@ -38,13 +49,25 @@ serde_json = "1"
 # already in the workspace lockfile via tauri).
 base64 = "0.22"
 png = "0.17"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+# Only compiled with gamepad_owner.rs under gamepad-diagnostics (that module
+# was previously unwired, so this was never needed before).
+async-trait = { version = "0.1", optional = true }
 # Native video windows (helper process owns the main-thread event loop;
 # Tauri owns main in the app process). softbuffer = CPU blit, no GPU APIs,
 # no extra dylibs — trivially packable.
 winit = "0.30"
 softbuffer = "0.4"
 cpal = "0.15"
+# P2P direct host: local signaling server (axum WS over tokio-rustls) +
+# ephemeral per-room TLS identity (rcgen/ring via golive-core room_invite) +
+# password hashing (argon2id) + NIC enumeration for the UI picker. Central
+# path untouched.
+axum = { version = "0.8", features = ["ws"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+argon2 = "0.5"
+rand = "0.8"
+if-addrs = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "net"] }

@@ -88,7 +88,8 @@ impl VideoSource for MockSource {
         let fail_after = self.fail_after.clone();
         let fps = config.fps.max(1);
         let (tx, rx) = mpsc::sync_channel::<CapturePacket>(2);
-        let error: Arc<std::sync::Mutex<Option<PlatformError>>> = Arc::new(std::sync::Mutex::new(None));
+        let error: Arc<std::sync::Mutex<Option<PlatformError>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let error_ = Arc::clone(&error);
         let stop_ = Arc::clone(&stop_flag);
@@ -227,7 +228,10 @@ mod tests {
     fn scripted_failure_surfaces_typed() {
         let info = info();
         let mut source = MockSource::open(&info).unwrap();
-        source.frames = vec![MockSource::display("x", 2, 2).with_solid_frame(1, 2, 3).frames.remove(0)];
+        source.frames = vec![MockSource::display("x", 2, 2)
+            .with_solid_frame(1, 2, 3)
+            .frames
+            .remove(0)];
         source.fail_after = Some((1, PlatformError::SourceGone { id: "9".into() }));
         let stream = source.start(&CaptureConfig::default()).unwrap();
         assert!(stream.next_frame(Duration::from_secs(5)).is_ok());

@@ -15,12 +15,18 @@ pub struct Support {
 
 #[allow(dead_code)]
 const fn yes(reason: &'static str) -> Support {
-    Support { supported: true, reason }
+    Support {
+        supported: true,
+        reason,
+    }
 }
 
 #[allow(dead_code)]
 const fn no(reason: &'static str) -> Support {
-    Support { supported: false, reason }
+    Support {
+        supported: false,
+        reason,
+    }
 }
 
 /// The four axes the UI cares about.
@@ -75,7 +81,13 @@ mod tests {
     #[test]
     fn reasons_are_never_empty() {
         let caps = capabilities();
-        for support in [caps.display, caps.window, caps.camera, caps.app_audio, caps.exclusion] {
+        for support in [
+            caps.display,
+            caps.window,
+            caps.camera,
+            caps.app_audio,
+            caps.exclusion,
+        ] {
             assert!(!support.reason.is_empty());
         }
     }

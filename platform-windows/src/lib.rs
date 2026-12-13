@@ -29,8 +29,18 @@ mod copy;
 mod d3d;
 mod dxgi;
 mod map;
+mod network;
 mod resource;
 mod wgc;
+
+#[cfg(feature = "gamepad-lvh-experimental")]
+pub mod gamepad_lvh;
+
+#[cfg(all(feature = "pyrowave-experimental", target_os = "windows"))]
+pub mod pyrowave;
+
+#[cfg(all(feature = "pyrowave-experimental", target_os = "windows"))]
+pub use pyrowave::backend as pyrowave_backend;
 
 pub use audio::{
     is_process_loopback_supported, list_audio_apps, start_audio_tap, start_audio_tap_include,
@@ -39,6 +49,7 @@ pub use audio::{
 pub use wgc::window_pid;
 
 pub use copy::{copy_tight_bgra, gate_open, initial_last_ns, interval_ns};
+pub use network::{Ipv4Route, bind_tcp_listener, bind_udp, connect_tcp, connect_tcp_blocking, route_for_local_ipv4, route_for_remote_ipv4, try_recv_from};
 
 /// Copy shown when Windows denies capture. Points at Settings, never at a title.
 pub const PERMISSION_HINT: &str =

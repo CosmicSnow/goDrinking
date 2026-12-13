@@ -144,9 +144,32 @@ export function leaveRoom(): Promise<void> {
 }
 
 /** Inicia o share. Perfil opcional: sem ele o backend usa 720p30. */
-export function startShare(source: string, profile?: QualityProfile): Promise<void> {
+export interface CodecProfile { width: number; height: number; fps: number }
+
+export interface GamepadWatcherSnapshot {
+  snapshot_id: string;
+  member: string;
+  nickname: string;
+  granted: boolean;
+  live: boolean;
+}
+export interface GamepadGrantResult {
+  snapshot_id: string;
+  member: string;
+  slot: number | null;
+  error: string | null;
+}
+export interface GamepadCapability { supported: boolean; reason?: string | null }
+export const gamepadCapability = (): Promise<GamepadCapability> => invoke("gamepad_capability");
+export const gamepadSnapshot = (): Promise<GamepadWatcherSnapshot[]> => invoke("gamepad_snapshot");
+export const gamepadProvision = (): Promise<void> => invoke("gamepad_provision");
+export const gamepadGrantAll = (snapshotIds: string[]): Promise<GamepadGrantResult[]> =>
+  invoke("gamepad_grant_all", { snapshotIds });
+export const gamepadRevokePlayer = (snapshotId: string): Promise<void> =>
+  invoke("gamepad_revoke_player", { snapshotId });
+export function startShare(source: string, profile?: QualityProfile, codec?: "pyrowave" | "h264", codecProfile?: CodecProfile): Promise<void> {
   if (!profile) {
-    return invoke<void>("start_share", { source });
+    return invoke<void>("start_share", { source, ...(codec ? { codec } : {}), ...(codec === "pyrowave" && codecProfile ? { codecProfile } : {}) });
   }
   const { w, h, bitrate_kbps, fps } = profile;
   return invoke<void>("start_share", {
@@ -155,7 +178,19 @@ export function startShare(source: string, profile?: QualityProfile): Promise<vo
     h,
     bitrateKbps: bitrate_kbps,
     fps,
+    ...(codec ? { codec } : {}),
   });
+}
+
+export interface VideoCodecCapabilities {
+  h264: boolean;
+  pyrowave: boolean;
+  pyrowave_reason?: string | null;
+  pyrowave_profiles?: CodecProfile[];
+}
+
+export function videoCodecCapabilities(): Promise<VideoCodecCapabilities> {
+  return invoke<VideoCodecCapabilities>("video_codec_capabilities");
 }
 
 /** Para o share (links e captura liberados no backend). */
@@ -278,6 +313,77 @@ export function getMediaCounters(): Promise<MediaCounters> {
 /** Define a base do rendezvous. Retorna a base normalizada. */
 export function setServer(base: string): Promise<string> {
   return invoke<string>("set_server", { base });
+}
+
+// ---------------------------------------------------------------------------
+// P2P manual: native-only; secure invite contract, never raw WebSocket guest joins.
+// ---------------------------------------------------------------------------
+
+/** Forma de conexão da home (central = servidor, como hoje). */
+export type ConnMode = "central" | "p2p-direct";
+/** Legacy shape retained for unrelated exported address formatting helpers. */
+export interface P2pPeer { room: string; host: string; port: number; addrs: string[]; seenAt?: number }
+
+export interface P2pHostInfo {
+  room: string;
+  bindIp: string;
+  wsUrl: string;
+  addrs: string[];
+  port: number;
+  wsUrls: string[];
+  invite?: string;
+  shortCode?: string | null;
+}
+
+export interface P2pAddress {
+  ip: string;
+  interface: string;
+  loopback: boolean;
+}
+
+export function p2pListAddresses(): Promise<P2pAddress[]> {
+  return invoke<P2pAddress[]>("p2p_list_addresses");
+}
+
+export async function p2pStartHost(
+  nickname: string,
+  bindIp: string,
+  roomName?: string,
+  password?: string,
+): Promise<P2pHostInfo> {
+  const room = (roomName ?? "").trim() || "sala";
+  return invoke<P2pHostInfo>("p2p_start_host", {
+    nickname, bindIp, roomName: room, password: password ?? "",
+  });
+}
+
+/**
+ * Entra como guest num host P2P (`IP[:porta]`). Falhas nativas são preservadas.
+ */
+export async function p2pJoinGuest(
+  invite: string,
+  nickname: string,
+  password?: string,
+): Promise<string> {
+  return invoke<string>("p2p_join_guest", { invite, nickname, password: password ?? "" });
+}
+
+/** Explicit opt-in for the native invite-less IPv4 join path. */
+export async function p2pIpJoinAvailable(): Promise<boolean> {
+  try {
+    return (await invoke<boolean>("p2p_ip_join_available")) === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function p2pJoinGuestIp(
+  endpoint: string,
+  nickname: string,
+  password: string,
+  shortCode: string,
+): Promise<string> {
+  return invoke<string>("p2p_join_guest_ip", { endpoint, nickname, password, shortCode });
 }
 
 // ---------------------------------------------------------------------------

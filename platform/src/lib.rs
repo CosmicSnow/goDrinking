@@ -21,6 +21,7 @@ pub mod capture_probe;
 pub mod convert;
 pub mod error;
 pub mod mock;
+pub mod pyrowave;
 pub mod traits;
 pub mod types;
 #[cfg(target_os = "windows")]

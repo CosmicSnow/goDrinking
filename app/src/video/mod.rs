@@ -39,11 +39,11 @@ use transport_unix as transport;
 #[cfg(windows)]
 use transport_windows as transport;
 
-pub use transport::{connect as connect_helper, helper_file_name, FeedStream, HelperStream};
 use transport::{bind, prepare_feed_stream};
+pub use transport::{connect as connect_helper, helper_file_name, FeedStream, HelperStream};
 
 use golive_core::media::PresentedFrame;
-use golive_core::trace::{Trace, Stage, Sample as TraceSample};
+use golive_core::trace::{Sample as TraceSample, Stage, Trace};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -82,14 +82,25 @@ pub struct Rect {
 
 pub fn letterbox(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return Rect { x: 0, y: 0, w: 0, h: 0 };
+        return Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
     }
     // Compare aspect ratios without floats: fit by width or by height.
     let fit_w = (dst_w as u64) * (src_h as u64) <= (dst_h as u64) * (src_w as u64);
     let (w, h) = if fit_w {
-        (dst_w, ((dst_w as u64) * (src_h as u64) / (src_w as u64)) as u32)
+        (
+            dst_w,
+            ((dst_w as u64) * (src_h as u64) / (src_w as u64)) as u32,
+        )
     } else {
-        (((dst_h as u64) * (src_w as u64) / (src_h as u64)) as u32, dst_h)
+        (
+            ((dst_h as u64) * (src_w as u64) / (src_h as u64)) as u32,
+            dst_h,
+        )
     };
     Rect {
         x: (dst_w - w) / 2,
@@ -174,8 +185,7 @@ pub fn scale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Ve
 /// RGBA bytes to softbuffer pixels: `0x00RRGGBB` per the softbuffer docs
 /// (highest byte zero, then R, G, B). Alpha is dropped (X).
 pub fn rgba_to_xrgb8888(rgba: &[u8]) -> Vec<u32> {
-    rgba
-        .chunks_exact(4)
+    rgba.chunks_exact(4)
         .map(|px| ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32))
         .collect()
 }
@@ -209,7 +219,12 @@ pub struct ViewState {
 
 impl ViewState {
     pub fn new() -> Self {
-        Self { zoom: MIN_ZOOM, ox: 0.0, oy: 0.0, fullscreen: false }
+        Self {
+            zoom: MIN_ZOOM,
+            ox: 0.0,
+            oy: 0.0,
+            fullscreen: false,
+        }
     }
 
     /// Scaled picture size for `rect` at the current zoom.
@@ -288,10 +303,7 @@ pub fn clamp_offset(ox: f32, oy: f32, rect: Rect, zoom: f32) -> (f32, f32) {
     let zoom = clamp_zoom(zoom);
     let max_ox = (rect.w as f32 * zoom - rect.w as f32).max(0.0);
     let max_oy = (rect.h as f32 * zoom - rect.h as f32).max(0.0);
-    (
-        ox.clamp(0.0, max_ox),
-        oy.clamp(0.0, max_oy),
-    )
+    (ox.clamp(0.0, max_ox), oy.clamp(0.0, max_oy))
 }
 
 /// Zoom factor for a line-based scroll delta (`dy > 0` zooms in).
@@ -358,7 +370,8 @@ fn glyph_3x5(c: char) -> [u8; 5] {
 }
 
 /// One-line help copy (single line, ASCII only by construction).
-pub const HELP_LINE: &str = "RESIZE EDGES  WHEEL: ZOOM  DRAG: PAN  F / DBL-CLICK: FULLSCREEN  ESC: EXIT";
+pub const HELP_LINE: &str =
+    "RESIZE EDGES  WHEEL: ZOOM  DRAG: PAN  F / DBL-CLICK: FULLSCREEN  ESC: EXIT";
 
 /// Pixel width of `text` at `scale` (3px glyph + 1px tracking).
 pub fn text_width_px(text: &str, scale: u32) -> u32 {
@@ -423,8 +436,7 @@ pub const STATS_WINDOW_SECS: f32 = 3.0;
 pub const LINK_CODEC: &str = "H.264 Constrained Baseline";
 /// Delay note: an RTT-based estimate needs core PC stats, which the core
 /// does not expose — this stays `None` (BLOQUEADO on core telemetry).
-pub const DELAY_NOTE: &str =
-    "estimativa indisponivel: RTT do par ICE nao exposto pelo core";
+pub const DELAY_NOTE: &str = "estimativa indisponivel: RTT do par ICE nao exposto pelo core";
 /// Bitrate note: measured on presented RGBA bytes (post-decode), not the
 /// wire H.264 bitrate (also needs core telemetry).
 pub const BITRATE_NOTE: &str = "medido em bytes RGBA apresentados (pos-decode)";
@@ -608,7 +620,10 @@ impl VideoWindow {
             std::thread::Builder::new()
                 .name("golive-video-feed".into())
                 .spawn(move || {
-                    feed_loop(sock_path, helper, title, w, h, slot, &stop, &presented, &stats, &healthy, &peer_gone);
+                    feed_loop(
+                        sock_path, helper, title, w, h, slot, &stop, &presented, &stats, &healthy,
+                        &peer_gone,
+                    );
                 })
                 .ok()
         };
@@ -643,13 +658,19 @@ impl VideoWindow {
     /// ack-stamped samples).
     pub fn render_fps(&self) -> f32 {
         let now = Instant::now();
-        self.stats.lock().map(|mut s| s.render_fps(now)).unwrap_or(0.0)
+        self.stats
+            .lock()
+            .map(|mut s| s.render_fps(now))
+            .unwrap_or(0.0)
     }
 
     /// Measured bits/s over the moving window (presented RGBA bytes).
     pub fn bitrate_bps(&self) -> u64 {
         let now = Instant::now();
-        self.stats.lock().map(|mut s| s.bitrate_bps(now)).unwrap_or(0)
+        self.stats
+            .lock()
+            .map(|mut s| s.bitrate_bps(now))
+            .unwrap_or(0)
     }
 
     /// Contracted resolution (handshake dims; the title carries it too).
@@ -862,7 +883,13 @@ fn feed_loop(
         let bytes = frame.data.len() as u64;
         let started = trace.start();
         if let Err(e) = write_frame(&mut sock, &frame) {
-            trace.record(TraceSample { errors: 1, ..Default::default() }, started);
+            trace.record(
+                TraceSample {
+                    errors: 1,
+                    ..Default::default()
+                },
+                started,
+            );
             if peer_gone_error(&e) {
                 peer_gone.store(true, Ordering::Release);
             }
@@ -872,7 +899,13 @@ fn feed_loop(
         let acked = match drain_present_acks(&mut sock) {
             Ok(n) => n,
             Err(e) => {
-                trace.record(TraceSample { errors: 1, ..Default::default() }, started);
+                trace.record(
+                    TraceSample {
+                        errors: 1,
+                        ..Default::default()
+                    },
+                    started,
+                );
                 if peer_gone_error(&e) {
                     peer_gone.store(true, Ordering::Release);
                 }
@@ -882,7 +915,9 @@ fn feed_loop(
         };
         let now = Instant::now();
         if acked > 0 {
-            let gap_us = last_ack.map(|t| now.duration_since(t).as_micros() as u64).unwrap_or(0);
+            let gap_us = last_ack
+                .map(|t| now.duration_since(t).as_micros() as u64)
+                .unwrap_or(0);
             last_ack = Some(now);
             presented.fetch_add(acked, Ordering::Relaxed);
             if let Ok(mut stats) = present_stats.lock() {
@@ -890,22 +925,38 @@ fn feed_loop(
                     stats.push(now, bytes);
                 }
             }
-            trace.record(TraceSample {
-                frames: acked, bytes: bytes.saturating_mul(acked), width: w as u32, height: h as u32, max_gap_us: gap_us,
-                ..Default::default()
-            }, started);
+            trace.record(
+                TraceSample {
+                    frames: acked,
+                    bytes: bytes.saturating_mul(acked),
+                    width: w as u32,
+                    height: h as u32,
+                    max_gap_us: gap_us,
+                    ..Default::default()
+                },
+                started,
+            );
         } else {
-            trace.record(TraceSample {
-                frames: 1, bytes, width: w as u32, height: h as u32,
-                ..Default::default()
-            }, started);
+            trace.record(
+                TraceSample {
+                    frames: 1,
+                    bytes,
+                    width: w as u32,
+                    height: h as u32,
+                    ..Default::default()
+                },
+                started,
+            );
         }
         loop {
             if stop.load(Ordering::Acquire) {
                 return;
             }
             match slot.wait(IDLE_TICK) {
-                SlotWait::Frame(next) => { frame = next; break; },
+                SlotWait::Frame(next) => {
+                    frame = next;
+                    break;
+                }
                 // Keep waiting; only a fresh frame may reach the write above.
                 // The helper freezes on its own clock.
                 SlotWait::Timeout => continue,
@@ -1052,7 +1103,12 @@ mod tests {
         // Same aspect fills exactly.
         assert_eq!(
             letterbox(1280, 720, 960, 540),
-            Rect { x: 0, y: 0, w: 960, h: 540 }
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 540
+            }
         );
         // Wide source in square dst: bars top/bottom.
         let rect = letterbox(1280, 720, 500, 500);
@@ -1066,15 +1122,33 @@ mod tests {
         assert_eq!(rect.x, (960 - 303) / 2);
         // Ultrawide in 16:9: full width, bars top/bottom (contain).
         let rect = letterbox(3440, 1440, 1280, 720);
-        assert_eq!(rect, Rect { x: 0, y: (720 - 535) / 2, w: 1280, h: 535 });
+        assert_eq!(
+            rect,
+            Rect {
+                x: 0,
+                y: (720 - 535) / 2,
+                w: 1280,
+                h: 535
+            }
+        );
         // Degenerate inputs never panic, never negative.
         assert_eq!(
             letterbox(0, 720, 960, 540),
-            Rect { x: 0, y: 0, w: 0, h: 0 }
+            Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0
+            }
         );
         assert_eq!(
             letterbox(1280, 720, 0, 0),
-            Rect { x: 0, y: 0, w: 0, h: 0 }
+            Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0
+            }
         );
     }
 
@@ -1089,7 +1163,13 @@ mod tests {
     fn peer_gone_splits_helper_exit_from_wedged_helper() {
         use std::io::ErrorKind::*;
         // Reset-like failures: the helper is gone (window closed / crash).
-        for kind in [ConnectionReset, ConnectionAborted, BrokenPipe, NotConnected, UnexpectedEof] {
+        for kind in [
+            ConnectionReset,
+            ConnectionAborted,
+            BrokenPipe,
+            NotConnected,
+            UnexpectedEof,
+        ] {
             assert!(
                 peer_gone_error(&std::io::Error::new(kind, "gone")),
                 "peer gone: {kind:?}"
@@ -1213,7 +1293,8 @@ mod tests {
         let mk = |v: u8| PresentedFrame {
             w: 1,
             h: 1,
-            format: golive_core::media::PixelFormat::Rgba, data: vec![v, v, v, 255],
+            format: golive_core::media::PixelFormat::Rgba,
+            data: vec![v, v, v, 255],
         };
         push.push(mk(1));
         push.push(mk(2));
@@ -1245,7 +1326,8 @@ mod tests {
         // No helper binary is spawned here: stop() before any frame must be
         // prompt and leave no socket behind.
         let presented = Arc::new(AtomicU64::new(0));
-        let (mut window, _push) = VideoWindow::spawn("test".into(), 1280, 720, Arc::clone(&presented));
+        let (mut window, _push) =
+            VideoWindow::spawn("test".into(), 1280, 720, Arc::clone(&presented));
         assert!(window.healthy());
         assert_eq!(window.presented(), 0);
         assert_eq!(window.title(), "test");
@@ -1279,7 +1361,12 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while presented.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
-            push.push(PresentedFrame { w: 320, h: 180, format: golive_core::media::PixelFormat::Rgba, data: rgba.clone() });
+            push.push(PresentedFrame {
+                w: 320,
+                h: 180,
+                format: golive_core::media::PixelFormat::Rgba,
+                data: rgba.clone(),
+            });
             std::thread::sleep(Duration::from_millis(200));
         }
         let shown = presented.load(Ordering::Relaxed);
@@ -1301,10 +1388,14 @@ mod tests {
             return;
         }
         let presented = Arc::new(AtomicU64::new(0));
-        let (mut window, push) = VideoWindow::spawn_with(
-            "idle-test".into(), 32, 32, Arc::clone(&presented), helper,
-        );
-        let frame = || PresentedFrame { w: 32, h: 32, format: golive_core::media::PixelFormat::Rgba, data: vec![128; 32 * 32 * 4] };
+        let (mut window, push) =
+            VideoWindow::spawn_with("idle-test".into(), 32, 32, Arc::clone(&presented), helper);
+        let frame = || PresentedFrame {
+            w: 32,
+            h: 32,
+            format: golive_core::media::PixelFormat::Rgba,
+            data: vec![128; 32 * 32 * 4],
+        };
         push.push(frame());
         let deadline = Instant::now() + Duration::from_secs(15);
         while presented.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
@@ -1341,7 +1432,12 @@ mod tests {
 
     #[test]
     fn zoom_by_keeps_cursor_point_stable() {
-        let rect = Rect { x: 100, y: 50, w: 400, h: 300 };
+        let rect = Rect {
+            x: 100,
+            y: 50,
+            w: 400,
+            h: 300,
+        };
         let mut view = ViewState::new();
         let cursor = (300.0, 200.0);
         // Content point under the cursor before zoom (1x: offset zero).
@@ -1353,13 +1449,24 @@ mod tests {
             (view.ox + (cursor.0 - rect.x as f32)) / view.zoom,
             (view.oy + (cursor.1 - rect.y as f32)) / view.zoom,
         );
-        assert!((after.0 - before.0).abs() < 0.01, "x stable: {after:?} vs {before:?}");
-        assert!((after.1 - before.1).abs() < 0.01, "y stable: {after:?} vs {before:?}");
+        assert!(
+            (after.0 - before.0).abs() < 0.01,
+            "x stable: {after:?} vs {before:?}"
+        );
+        assert!(
+            (after.1 - before.1).abs() < 0.01,
+            "y stable: {after:?} vs {before:?}"
+        );
     }
 
     #[test]
     fn zoom_out_to_1x_clears_pan() {
-        let rect = Rect { x: 0, y: 0, w: 400, h: 300 };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 300,
+        };
         let mut view = ViewState::new();
         view.zoom_by(rect, (200.0, 150.0), 3.0);
         view.pan_by(rect, -50.0, -40.0);
@@ -1370,7 +1477,12 @@ mod tests {
 
     #[test]
     fn pan_drags_the_picture_with_the_cursor() {
-        let rect = Rect { x: 0, y: 0, w: 400, h: 300 };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 300,
+        };
         let mut view = ViewState::new();
         view.zoom = 2.0;
         view.ox = 100.0;
@@ -1383,7 +1495,12 @@ mod tests {
 
     #[test]
     fn pan_clamps_inside_zoomed_picture() {
-        let rect = Rect { x: 0, y: 0, w: 400, h: 300 };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 300,
+        };
         let mut view = ViewState::new();
         // No-op at 1x.
         view.pan_by(rect, 500.0, 500.0);
@@ -1450,7 +1567,10 @@ mod tests {
         let mut buf = vec![0u32; 4 * 4];
         draw_text(&mut buf, 4, 4, 2, 2, 2, HELP_LINE, 0x00FFFFFF);
         assert!(buf.iter().any(|p| *p != 0), "some pixels land inside");
-        assert_eq!(text_width_px(HELP_LINE, 2), HELP_LINE.chars().count() as u32 * 4 * 2 - 2);
+        assert_eq!(
+            text_width_px(HELP_LINE, 2),
+            HELP_LINE.chars().count() as u32 * 4 * 2 - 2
+        );
         assert_eq!(text_width_px("", 2), 0);
         assert_eq!(text_height_px(2), 10);
     }
@@ -1466,7 +1586,11 @@ mod tests {
             stats.push(start + Duration::from_millis(n * 1000 / 30), 1000);
         }
         let now = start + Duration::from_secs(3);
-        assert!((stats.render_fps(now) - 30.0).abs() < 0.5, "fps {}", stats.render_fps(now));
+        assert!(
+            (stats.render_fps(now) - 30.0).abs() < 0.5,
+            "fps {}",
+            stats.render_fps(now)
+        );
         assert_eq!(stats.bitrate_bps(now), 240_000);
         // Window slides: samples older than 3 s fall off.
         let later = start + Duration::from_secs(6);
@@ -1479,7 +1603,12 @@ mod tests {
     fn push_counter_feeds_dropped_estimate() {
         let (push, _slot) = FrameSlot::channel();
         assert_eq!(push.counter().load(Ordering::Relaxed), 0);
-        let mk = || PresentedFrame { w: 1, h: 1, format: golive_core::media::PixelFormat::Rgba, data: vec![0, 0, 0, 255] };
+        let mk = || PresentedFrame {
+            w: 1,
+            h: 1,
+            format: golive_core::media::PixelFormat::Rgba,
+            data: vec![0, 0, 0, 255],
+        };
         push.push(mk());
         push.push(mk());
         assert_eq!(push.counter().load(Ordering::Relaxed), 2);
@@ -1516,13 +1645,23 @@ mod tests {
     #[test]
     fn frame_roundtrip_and_ack_shape() {
         let (mut a, mut b) = connected_pair();
-        let frame = PresentedFrame { w: 2, h: 1, format: golive_core::media::PixelFormat::Rgba, data: vec![9u8; 8] };
+        let frame = PresentedFrame {
+            w: 2,
+            h: 1,
+            format: golive_core::media::PixelFormat::Rgba,
+            data: vec![9u8; 8],
+        };
         write_frame(&mut a, &frame).unwrap();
         let mut len = [0u8; 4];
         b.read_exact(&mut len).unwrap();
         assert_eq!(u32::from_le_bytes(len) as usize, 8);
         // Size mismatch never hits the wire.
-        let bad = PresentedFrame { w: 2, h: 1, format: golive_core::media::PixelFormat::Rgba, data: vec![0u8; 4] };
+        let bad = PresentedFrame {
+            w: 2,
+            h: 1,
+            format: golive_core::media::PixelFormat::Rgba,
+            data: vec![0u8; 4],
+        };
         assert!(write_frame(&mut a, &bad).is_err());
         // Ack shape: exactly 0x01 accepted.
         b.write_all(&[0x01]).unwrap();
