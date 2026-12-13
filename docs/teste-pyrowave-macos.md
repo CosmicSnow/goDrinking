@@ -1,5 +1,7 @@
 # Como testar o PyroWave no Mac
 
+Para a versão 0.7.23 com perfis, consulte o [roteiro de desktop](teste-desktop-0.7.23.md). Os pacotes abaixo são testes anteriores.
+
 Este teste usa a build experimental `goDrinking-PyroWave-teste-macOS-arm64.zip` em **todos** os Macs Apple Silicon participantes. O ZIP da sala VPN com H.264 não inclui o PyroWave. A build experimental é local, sem notarização.
 
 1. Siga os passos de conexão, criação e entrada do [roteiro da sala VPN](teste-sala-vpn.md). Para testar que o criador não precisa transmitir, use três Macs: A cria a sala, B transmite e C assiste.

@@ -1,6 +1,6 @@
 [package]
 name = "golive-app"
-version = "0.7.22"
+version = "0.7.23"
 edition = "2021"
 default-run = "goDrinking"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -12,17 +12,19 @@ crate-type = ["rlib"]
 
 [features]
 video-helper-bin = []
-pyrowave-experimental = ["golive-platform-macos/pyrowave-experimental"]
+pyrowave-experimental = ["golive-platform-macos/pyrowave-experimental", "golive-platform-windows/pyrowave-experimental"]
+gamepad-transport = ["dep:async-trait"]
+gamepad-ojd = ["gamepad-transport"]
 # Headless diagnostic gamepad path (host + viewer integration tests only).
 # Off by default; enables no product capability, no OS injection, and no
 # frontend surface. The Windows gamepad lane owns its own feature.
-gamepad-diagnostics = ["dep:async-trait"]
+gamepad-diagnostics = ["gamepad-transport"]
 # Native Windows virtual-gamepad backend (LvH shim, caller-provisioned).
 # Off by default; enables no product capability by itself — the app only
 # touches it after an explicit, consented provision on Windows MSVC, and
 # never activates a device without it. Requires a prebuilt shim (see
 # platform-windows build script); never downloaded or installed by Cargo.
-gamepad-lvh-experimental = ["golive-platform-windows/gamepad-lvh-experimental"]
+gamepad-lvh-experimental = ["gamepad-transport", "golive-platform-windows/gamepad-lvh-experimental"]
 
 [[bin]]
 name = "goDrinking"

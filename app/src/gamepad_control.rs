@@ -1,14 +1,13 @@
 //! Production gamepad command seam: capability probing, explicit consent,
 //! and typed input over already-attached guarded channels.
 //!
-//! Contract (what a future UI binds to; no Tauri surface is added here):
+//! Play Together contract:
 //! - [`AppState::gamepad_capability`] reports whether a provisioned native
 //!   backend can actuate controllers on this host. Controls must never show
 //!   when it reports unavailable.
 //! - [`AppState::gamepad_provision`] is the single explicit broadcaster
 //!   opt-in. It binds exactly one native-sink [`GamepadOwner`] to this share
-//!   and refuses everywhere the capability probe fails, so default and macOS
-//!   builds can never touch a driver (no activation, no install, no prompt).
+//!   and refuses everywhere the capability probe fails.
 //! - [`AppState::gamepad_grant_player`] / [`AppState::gamepad_revoke_player`]
 //!   grant or revoke exactly one current watcher. The owner fence is resolved
 //!   under a short lock, the native wait runs with no app locks held (never
@@ -41,16 +40,13 @@
 //! reports its own result (partial failures never abort siblings), and no
 //! app-wide lock is ever held across the native backend ack.
 //!
-//! Host Tauri hookup (Play Together popup, mock-approved only): the four
+//! Host Tauri hookup (Play Together popup):
 //! host paths live in `lib.rs` — `gamepad_capability` reports
 //! `{supported, reason?}`, `gamepad_snapshot` returns the rows above,
 //! `gamepad_provision` arms the backend, `gamepad_grant_all` takes
 //! `{snapshotIds}` (individual grants reuse it with one id), and
 //! `gamepad_revoke_player` takes `{snapshotId}` and revokes only that exact
-//! fence. Every path rejects through [`AppState::require_gamepad_supported`]
-//! before acting while no product path is validated; the mock entry points
-//! below stay Rust-only with no Tauri diagnostic bypass. Viewer input/focus
-//! is a separate future API, not needed for the host popup.
+//! fence. The mock entry points stay Rust-only.
 
 /// Max `snapshot_id`s accepted per [`AppState::gamepad_grant_all`] call.
 /// Slots are further bounded by the owner's 4-controller cap.
@@ -165,19 +161,7 @@ pub struct GamepadCapability {
     pub reason: &'static str,
 }
 
-/// Tauri-facing capability report: `{supported, reason?}`. `supported` is
-/// true only for an approved device backend on this build for the current
-/// share. No backend is approved yet (Oracle: mock only), so this stays
-/// false on every product path — including Windows+lvh builds where the raw
-/// probe could succeed. Never flip on probe success alone.
-///
-/// REMAINING ENABLEMENT (all dormant until then): set `supported = true`
-/// only after (1) the Windows real-LVH backend is validated end-to-end on
-/// hardware AND (2) the macOS authorization path is validated; then extend
-/// the condition below with the live-share/provisioned facts for the build.
-/// Every Tauri mutation wrapper rejects through
-/// [`AppState::require_gamepad_supported`] first, so enablement is a single
-/// gate flip, never per-command surgery.
+/// Availability for the current share, independent of viewer input support.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GamepadCapabilityDto {
     pub supported: bool,
@@ -191,6 +175,18 @@ pub struct GamepadCapabilityDto {
 /// Windows MSVC it only asks the already-installed backend whether it is
 /// ready (see `golive_platform_windows::gamepad_lvh::probe_available`).
 pub fn probe_capability() -> GamepadCapability {
+    #[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+    {
+        let available = golive_platform_macos::gamepad::available();
+        return GamepadCapability {
+            available,
+            reason: if available {
+                "ready"
+            } else {
+                "Instale o OpenJoystickDriver 0.8.0 em Aplicativos, abra-o e reinicie o compartilhamento."
+            },
+        };
+    }
     #[cfg(all(
         target_os = "windows",
         target_env = "msvc",
@@ -199,10 +195,13 @@ pub fn probe_capability() -> GamepadCapability {
     {
         return probe_provisioned_backend();
     }
-    #[cfg(not(all(
-        target_os = "windows",
-        target_env = "msvc",
-        feature = "gamepad-lvh-experimental"
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "gamepad-ojd"),
+        all(
+            target_os = "windows",
+            target_env = "msvc",
+            feature = "gamepad-lvh-experimental"
+        )
     )))]
     {
         return GamepadCapability {
@@ -283,14 +282,20 @@ fn map_revoke_error(error: OwnerError) -> String {
 
 /// Stand the native backend up on the calling thread (never under app
 /// locks). Bounded by the worker handshake; the media pump is unaffected.
-#[cfg(all(
-    target_os = "windows",
-    target_env = "msvc",
-    feature = "gamepad-lvh-experimental"
+#[cfg(any(
+    all(target_os = "macos", feature = "gamepad-ojd"),
+    all(
+        target_os = "windows",
+        target_env = "msvc",
+        feature = "gamepad-lvh-experimental"
+    )
 ))]
-async fn build_native_sink() -> Result<crate::gamepad_host::WindowsSink, &'static str> {
-    match tokio::task::spawn_blocking(crate::gamepad_host::WindowsSink::start).await {
+async fn build_native_sink() -> Result<crate::gamepad_host::NativeSink, &'static str> {
+    match tokio::task::spawn_blocking(crate::gamepad_host::NativeSink::start).await {
         Ok(Ok(sink)) => Ok(sink),
+        #[cfg(target_os = "macos")]
+        _ => Err("ojd unavailable"),
+        #[cfg(not(target_os = "macos"))]
         _ => Err("gamepad backend unavailable"),
     }
 }
@@ -328,20 +333,25 @@ impl AppState {
         probe_capability()
     }
 
-    /// Tauri-facing capability report. Always `{supported: false}` until
-    /// the enablement gate in [`GamepadCapabilityDto`] is satisfied by a
-    /// validated product path — never a live backend probe, never DOM state.
     pub fn gamepad_capability_dto(&self) -> GamepadCapabilityDto {
+        let cap = probe_capability();
+        let eligible = self.inner.lock().is_ok_and(|inner| {
+            inner.provisioned_gamepad.is_some() || provision_preconditions(&inner).is_ok()
+        });
+        let supported = cap.available && eligible;
         GamepadCapabilityDto {
-            supported: false,
-            reason: Some("gamepad unavailable".to_string()),
+            supported,
+            reason: (!supported).then(|| {
+                if !eligible {
+                    "gamepad unavailable".to_owned()
+                } else {
+                    cap.reason.to_owned()
+                }
+            }),
         }
     }
 
-    /// Command-level gate every Tauri host path calls before acting. Keeps
-    /// all mutation wrapper branches dormant while no product path is
-    /// validated; the Rust-only mock entry points below bypass nothing —
-    /// they are the separately tested seam, never exposed to the DOM.
+    /// Command-level gate for every Tauri host path.
     pub fn require_gamepad_supported(&self) -> Result<(), String> {
         if self.gamepad_capability_dto().supported {
             Ok(())
@@ -361,22 +371,29 @@ impl AppState {
             return Err(cap.reason.to_string());
         }
         // Phase 1: preconditions under a short lock. No awaits, no backend.
-        {
+        let share = {
             let inner = self
                 .inner
                 .lock()
                 .map_err(|_| "state lock poisoned".to_string())?;
+            if inner.provisioned_gamepad.is_some() {
+                return Ok(());
+            }
             provision_preconditions(&inner)?;
-        }
+            inner.owner.snapshot().share.id
+        };
         // Phase 2+3: stand the native backend up with no app locks held,
         // then revalidate and install. The owner starts on its own
         // dedicated thread; nothing here holds app locks across awaits.
         // Native-only: on other hosts the capability gate above already
         // refused, so this block is compiled out entirely.
-        #[cfg(all(
-            target_os = "windows",
-            target_env = "msvc",
-            feature = "gamepad-lvh-experimental"
+        #[cfg(any(
+            all(target_os = "macos", feature = "gamepad-ojd"),
+            all(
+                target_os = "windows",
+                target_env = "msvc",
+                feature = "gamepad-lvh-experimental"
+            )
         ))]
         {
             let sink = build_native_sink().await?;
@@ -389,24 +406,28 @@ impl AppState {
                     .lock()
                     .map_err(|_| "state lock poisoned".to_string())?;
                 // Revalidate: the share may have ended while the worker started.
-                if provision_preconditions(&inner).is_err() || inner.provisioned_gamepad.is_some() {
-                    let owner = owner;
+                if provision_preconditions(&inner).is_ok()
+                    && inner.owner.snapshot().share.id == share
+                {
+                    inner.provisioned_gamepad = Some(Arc::new(owner));
                     drop(inner);
-                    let _ = owner.stop().await;
-                    return Err("share ended; retry provision".to_string());
+                    self.session_log("gamepad provisioned".to_string());
+                    return Ok(());
                 }
-                inner.provisioned_gamepad = Some(Arc::new(owner));
             }
-            self.session_log("gamepad provisioned".to_string());
-            Ok(())
+            let _ = owner.stop().await;
+            Err("share ended; retry provision".to_string())
         }
-        #[cfg(not(all(
-            target_os = "windows",
-            target_env = "msvc",
-            feature = "gamepad-lvh-experimental"
+        #[cfg(not(any(
+            all(target_os = "macos", feature = "gamepad-ojd"),
+            all(
+                target_os = "windows",
+                target_env = "msvc",
+                feature = "gamepad-lvh-experimental"
+            )
         )))]
         {
-            let _ = cap;
+            let _ = share;
             Err("gamepad backend unavailable".to_string())
         }
     }
@@ -633,8 +654,8 @@ impl AppState {
         };
         let mut rows = Vec::with_capacity(captured.len());
         for row in captured {
-            let granted = owner
-                .has_lease(row.fence)
+            let (ready, granted) = owner
+                .player_status(row.fence)
                 .await
                 .map_err(|_| "gamepad unavailable".to_string())?;
             rows.push(GamepadPlayerRow {
@@ -642,7 +663,7 @@ impl AppState {
                 member: row.member,
                 nickname: row.nickname,
                 granted,
-                live: row.live,
+                live: row.live && (ready || granted),
             });
         }
         Ok(rows)
@@ -759,12 +780,49 @@ impl AppState {
         host: &str,
         state: golive_core::gamepad::ControllerState,
     ) -> Result<(), String> {
+        self.gamepad_input_bound(host, state, None).await
+    }
+
+    pub async fn gamepad_wait_grant(&self, host: &str) -> Result<String, String> {
+        let (viewer, fence) = {
+            let inner = self.inner.lock().map_err(|_| "state unavailable")?;
+            let session = inner.viewers.get(host).ok_or("no watch")?;
+            if session.adopted.is_none() || crate::watch_session_is_dying(session) {
+                return Err("watch not ready".into());
+            }
+            (session.viewer.clone().ok_or("no viewer")?, session.fence)
+        };
+        let mut grants = viewer
+            .lock()
+            .await
+            .gamepad_channels()
+            .ok_or("no channel")?
+            .grants();
+        let lease = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            loop {
+                if let Some(lease) = *grants.borrow_and_update() {
+                    return Ok::<_, String>(lease);
+                }
+                grants.changed().await.map_err(|_| "watch ended")?;
+            }
+        })
+        .await
+        .map_err(|_| "grant timeout")??;
+        Ok(input_binding(host, &fence, lease))
+    }
+
+    pub async fn gamepad_input_bound(
+        &self,
+        host: &str,
+        state: golive_core::gamepad::ControllerState,
+        binding: Option<&str>,
+    ) -> Result<(), String> {
         if !state.is_valid() {
             return Err("invalid controller state".to_string());
         }
         // Detach the viewer object under a short lock; the send below holds
         // no app locks.
-        let viewer = {
+        let (viewer, fence) = {
             let inner = self
                 .inner
                 .lock()
@@ -781,10 +839,13 @@ impl AppState {
             if session.adopted.is_none() {
                 return Err("gamepad input not granted".to_string());
             }
-            session
-                .viewer
-                .clone()
-                .ok_or("no watched host".to_string())?
+            (
+                session
+                    .viewer
+                    .clone()
+                    .ok_or("no watched host".to_string())?,
+                session.fence,
+            )
         };
         let Some(viewer) = viewer.try_lock().ok() else {
             return Err("viewer busy".to_string());
@@ -795,12 +856,22 @@ impl AppState {
         let lease = channels
             .active_lease()
             .ok_or("gamepad input not granted".to_string())?;
+        if binding.is_some_and(|key| key != input_binding(host, &fence, lease)) {
+            return Err("gamepad grant expired".into());
+        }
         // Sequence under a short lock, then send with no app locks held.
         let seq = {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| "state lock poisoned".to_string())?;
+            if !inner
+                .viewers
+                .get(host)
+                .is_some_and(|s| s.fence == fence && !crate::watch_session_is_dying(s))
+            {
+                return Err("watch session ended".into());
+            }
             let next = inner.gamepad_control_seq.get(host).copied().unwrap_or(1);
             inner
                 .gamepad_control_seq
@@ -839,10 +910,19 @@ impl AppState {
     }
 }
 
+fn input_binding(host: &str, fence: &Fence, lease: golive_core::gamepad::Lease) -> String {
+    format!(
+        "{}.{}.{}",
+        encode_snapshot_id(host, fence),
+        lease.slot,
+        lease.generation
+    )
+}
+
 /// Which gamepad owner a host attach/register should use: the provisioned
 /// native owner when present, otherwise the diagnostic owner when armed.
 /// Never both for one link; `None` keeps the media-only path.
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+#[cfg(feature = "gamepad-transport")]
 pub(crate) fn gamepad_host_owner(state: &AppState) -> Option<Arc<GamepadOwner>> {
     let inner = state.inner.lock().ok()?;
     if let Some(owner) = inner.provisioned_gamepad.clone() {
@@ -857,7 +937,7 @@ pub(crate) fn gamepad_host_owner(state: &AppState) -> Option<Arc<GamepadOwner>> 
 
 /// Viewer attach gate: the diagnostic opt-in or the explicit production
 /// opt-in. Attaching is transport only — input still needs a grant.
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+#[cfg(feature = "gamepad-transport")]
 pub(crate) fn gamepad_viewer_opted_in(state: &AppState) -> bool {
     let control = state
         .inner

@@ -1,6 +1,6 @@
 //! Headless diagnostic gamepad loopback over real WSS signaling (direct
-//! rooms only, loopback). Requires the `gamepad-diagnostics` feature; no
-//! product capability, no OS injection, no injection into any real session.
+//! rooms only, loopback). Uses a recording sink except for the explicitly
+//! ignored macOS hardware check, which submits only neutral reports.
 //!
 //! ```sh
 //! CMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -25,6 +25,72 @@ use std::time::{Duration, Instant};
 const PASSWORD: &str = "gamepad-room-test-1";
 const BIND_IP: &str = "127.0.0.1";
 const FRAME_GOAL: u64 = 3;
+
+#[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires OpenJoystickDriver 0.8 running and macOS permissions"]
+async fn macos_remote_neutral_pad_appears_and_disappears() {
+    fn count() -> usize {
+        let output = std::process::Command::new("/usr/bin/hidutil")
+            .args([
+                "list",
+                "--ndjson",
+                "--matching",
+                r#"{"VendorID":0x045e,"ProductID":0x0b13}"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .count()
+    }
+    let room = setup_room().await;
+    let host = &room.sharer_id_on_watcher;
+    let member = &room.watcher_id_on_sharer;
+    room.sharer
+        .start_share(None, "synthetic", None)
+        .await
+        .unwrap();
+    wait_share_live(&room.sharer).await;
+    let initial = count();
+    room.sharer
+        .gamepad_provision()
+        .await
+        .expect("OJD must be installed and running");
+    room.watcher.gamepad_viewer_arm().await.unwrap();
+    room.watcher.watch(host).await.unwrap();
+    wait_decoded_frames(&room.watcher, FRAME_GOAL).await;
+    assert_eq!(count(), initial, "no device before consent");
+    room.sharer.gamepad_grant_player(member).await.unwrap();
+    let key = room.watcher.gamepad_wait_grant(host).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        room.watcher
+            .gamepad_input_bound(host, ControllerState::neutral(), Some(&key))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if count() > initial {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no new HID gamepad detected");
+    }
+    room.sharer.gamepad_revoke_player(member).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count() != initial {
+        assert!(
+            Instant::now() < deadline,
+            "HID device remained after revoke"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    room.watcher.leave().await.unwrap();
+    room.sharer.leave().await.unwrap();
+    room.creator.leave().await.unwrap();
+}
 const ROSTER_BUDGET: Duration = Duration::from_secs(15);
 const MEDIA_BUDGET: Duration = Duration::from_secs(40);
 
@@ -617,13 +683,18 @@ async fn headless_gamepad_provisioned_grant_revoke_rewatch_teardown() {
         "grant carries a bounded slot"
     );
     wait_player_input_accepted(&room.watcher, &host, one, "grant lets input through").await;
+    let binding = room
+        .watcher
+        .gamepad_wait_grant(&host)
+        .await
+        .expect("viewer grant");
     wait_mock_applies(&log, 1, 1, "grant lets input through").await;
     let two = ControllerState {
         buttons: 2,
         ..ControllerState::neutral()
     };
     room.watcher
-        .gamepad_player_input(&host, two)
+        .gamepad_input_bound(&host, two, Some(&binding))
         .await
         .expect("second snapshot");
     wait_mock_applies(&log, 2, 1, "second snapshot applies").await;
@@ -682,6 +753,15 @@ async fn headless_gamepad_provisioned_grant_revoke_rewatch_teardown() {
         .await
         .expect("grant after re-watch");
     wait_player_input_accepted(&room.watcher, &host, four, "re-grant resumes input").await;
+    assert!(room
+        .watcher
+        .gamepad_input_bound(&host, two, Some(&binding))
+        .await
+        .is_err());
+    assert_ne!(
+        binding,
+        room.watcher.gamepad_wait_grant(&host).await.unwrap()
+    );
     wait_mock_applies(&log, 4, 1, "re-grant resumes input").await;
 
     // Teardown: unwatch, stop, leave. The link teardown revokes the live

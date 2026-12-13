@@ -691,17 +691,8 @@ fn pump_composite(
                     None => bgra,
                 };
                 let small = prepare_bgra(composed, tw, th);
-                match golive_platform::bgra_to_i420(&small) {
-                    Ok(planar) => {
-                        let mut data = Vec::with_capacity((planar.w * planar.h * 3 / 2) as usize);
-                        data.extend_from_slice(&planar.y);
-                        data.extend_from_slice(&planar.u);
-                        data.extend_from_slice(&planar.v);
-                        let frame = I420Frame {
-                            w: planar.w as usize,
-                            h: planar.h as usize,
-                            data,
-                        };
+                match capture_i420(&small) {
+                    Ok(frame) => {
                         last_forwarded = Some(advance_forwarded(last_forwarded, now, interval));
                         // Self-view tap, independent of core backpressure.
                         tap.send(&frame);
@@ -732,9 +723,8 @@ fn pump_composite(
                             None => bgra,
                         };
                         let small = prepare_bgra(composed, tw, th);
-                        match golive_platform::bgra_to_i420(&small) {
-                            Ok(planar) => {
-                                let frame = pack_i420(planar);
+                        match capture_i420(&small) {
+                            Ok(frame) => {
                                 tap.send(&frame);
                                 let _ = core_tx.try_send(ExternalFrame::Cpu(frame));
                                 continue;
@@ -788,7 +778,15 @@ fn materialize_gpu(gpu: &GpuPixelBuffer) -> Option<BgraFrame> {
     }
 }
 
-/// Packs a planar conversion into the core/tap frame shape.
+fn capture_i420(frame: &BgraFrame) -> Result<I420Frame, golive_platform::ConvertError> {
+    Ok(I420Frame {
+        w: frame.w as usize,
+        h: frame.h as usize,
+        data: golive_platform::bgra_to_packed_i420(frame)?,
+    })
+}
+
+#[cfg(test)]
 fn pack_i420(planar: golive_platform::PlanarYuv) -> I420Frame {
     let mut data = Vec::with_capacity((planar.w * planar.h * 3 / 2) as usize);
     data.extend_from_slice(&planar.y);
@@ -819,8 +817,8 @@ fn tap_gpu_frame(
     };
     let (tw, th) = normalize_dims(bgra.w, bgra.h, target.0, target.1);
     let small = prepare_bgra(bgra, tw, th);
-    if let Ok(planar) = golive_platform::bgra_to_i420(&small) {
-        tap.send(&pack_i420(planar));
+    if let Ok(frame) = capture_i420(&small) {
+        tap.send(&frame);
     }
 }
 
@@ -1523,7 +1521,7 @@ fn pump_bridge_mode(
                     };
                     let (tw, th) = normalize_dims(bgra.w, bgra.h, target.0, target.1);
                     let small = prepare_bgra(bgra, tw, th);
-                    let Ok(planar) = golive_platform::bgra_to_i420(&small) else {
+                    let Ok(frame) = capture_i420(&small) else {
                         readback_skips += 1;
                         trace.record(
                             TraceSample {
@@ -1539,7 +1537,6 @@ fn pump_bridge_mode(
                         continue;
                     };
                     readback_skips = 0;
-                    let frame = pack_i420(planar);
                     last_forwarded = Some(advance_forwarded(last_forwarded, now, interval));
                     tap.send(&frame);
                     let sent = core_tx.try_send(ExternalFrame::Cpu(frame)).is_ok();
@@ -1593,17 +1590,8 @@ fn pump_bridge_mode(
                 // encoder never sees anything above the contract.
                 let (tw, th) = normalize_dims(bgra.w, bgra.h, target.0, target.1);
                 let small = prepare_bgra(bgra, tw, th);
-                match golive_platform::bgra_to_i420(&small) {
-                    Ok(planar) => {
-                        let mut data = Vec::with_capacity((planar.w * planar.h * 3 / 2) as usize);
-                        data.extend_from_slice(&planar.y);
-                        data.extend_from_slice(&planar.u);
-                        data.extend_from_slice(&planar.v);
-                        let frame = I420Frame {
-                            w: planar.w as usize,
-                            h: planar.h as usize,
-                            data,
-                        };
+                match capture_i420(&small) {
+                    Ok(frame) => {
                         last_forwarded = Some(advance_forwarded(last_forwarded, now, interval));
                         // Stage self-view tap: mirrors every converted frame,
                         // independent of core backpressure (a slow encoder

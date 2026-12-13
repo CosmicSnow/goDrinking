@@ -163,6 +163,9 @@ export interface GamepadCapability { supported: boolean; reason?: string | null 
 export const gamepadCapability = (): Promise<GamepadCapability> => invoke("gamepad_capability");
 export const gamepadSnapshot = (): Promise<GamepadWatcherSnapshot[]> => invoke("gamepad_snapshot");
 export const gamepadProvision = (): Promise<void> => invoke("gamepad_provision");
+export const gamepadWaitGrant = (host: string): Promise<string> => invoke("gamepad_wait_grant", { host });
+export const gamepadInput = (host: string, binding: string, input: import("./gamepad").GamepadWireState): Promise<void> =>
+  invoke("gamepad_input", { host, binding, ...input });
 export const gamepadGrantAll = (snapshotIds: string[]): Promise<GamepadGrantResult[]> =>
   invoke("gamepad_grant_all", { snapshotIds });
 export const gamepadRevokePlayer = (snapshotId: string): Promise<void> =>
@@ -183,6 +186,7 @@ export function startShare(source: string, profile?: QualityProfile, codec?: "py
 }
 
 export interface VideoCodecCapabilities {
+  gamepad_transport?: boolean;
   h264: boolean;
   pyrowave: boolean;
   pyrowave_reason?: string | null;

@@ -1,6 +1,5 @@
 /**
- * Local viewer-side Gamepad API groundwork only; not product-wired and not a
- * support guarantee for WKWebView. Browser permission/user activation and
+ * Local viewer-side Gamepad API capture. Browser permission/user activation and
  * runtime availability vary. Call start only after explicit local consent and
  * a verified remote lease; this module never grants leases or installs global
  * listeners.
@@ -58,6 +57,7 @@ export interface GamepadCaptureOptions {
   intervalMs?: number;
   /** Send one neutral snapshot on explicit stop only while lease remains valid. */
   neutralOnStop?: boolean;
+  onStop?: () => void;
 }
 
 export interface GamepadCapture {
@@ -82,6 +82,12 @@ export function startGamepadCapture(options: GamepadCaptureOptions): GamepadCapt
   let stopped = false;
   let inFlight = false;
   let pending: GamepadWireState | null = null;
+  let neutralPending = false;
+  const neutralize = () => {
+    if (options.verifiedLease() === lease) {
+      void options.send({ buttons: 0, axes: [0, 0, 0, 0], triggers: [0, 0] }, lease).catch(() => {});
+    }
+  };
   let handle: unknown;
 
   const environmentValid = () =>
@@ -95,6 +101,7 @@ export function startGamepadCapture(options: GamepadCaptureOptions): GamepadCapt
       stop();
     } finally {
       inFlight = false;
+      if (neutralPending) neutralize();
       if (!stopped && pending) {
         const next = pending;
         pending = null;
@@ -108,16 +115,23 @@ export function startGamepadCapture(options: GamepadCaptureOptions): GamepadCapt
     options.scheduler.clearInterval(handle);
     pending = null;
     if (options.neutralOnStop && options.verifiedLease() === lease) {
-      const neutral: GamepadWireState = { buttons: 0, axes: [0, 0, 0, 0], triggers: [0, 0] };
-      if (!inFlight) void options.send(neutral, lease).catch(() => {});
+      if (inFlight) neutralPending = true;
+      else neutralize();
     }
+    options.onStop?.();
   };
   const tick = () => {
     if (!environmentValid()) {
       stop();
       return;
     }
-    const current = options.getGamepads()[options.index];
+    let current: Gamepad | null;
+    try {
+      current = options.getGamepads()[options.index];
+    } catch {
+      stop();
+      return;
+    }
     if (!current || !current.connected || current.id !== identity.id ||
         current.index !== identity.index || current.mapping !== identity.mapping) {
       stop();

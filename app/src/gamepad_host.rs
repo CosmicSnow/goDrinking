@@ -1,7 +1,7 @@
 //! Bounded, thread-confined host sink prototype for the approved gamepad
 //! session coordinator.
 //!
-//! This module is intentionally not exported or wired yet. The generic worker
+//! The generic worker
 //! owns its runtime and slot table on one dedicated thread; no `Runtime` or
 //! borrowed native `Slot` crosses a thread boundary. A concrete
 //! `golive-platform-windows` adapter is compiled only for Windows/MSVC with
@@ -10,7 +10,7 @@
 //! accepted snapshot, so a virtual slot is created on that first Apply and
 //! input is submitted only after successful slot creation.
 //!
-//! There is no macOS virtual-device backend. Default callers use
+//! macOS uses the separately installed OpenJoystickDriver. Default callers use
 //! `UnavailableSink`; nothing activates a driver, installs a device, or falls
 //! back to a kernel/OS injection path. `ActionSink::enact` synchronously waits
 //! for a bounded worker acknowledgement: do not call it on a shared Tokio
@@ -472,7 +472,7 @@ mod windows_backend {
     use golive_core::gamepad::ControllerState;
     use golive_platform_windows::gamepad_lvh::{GamepadState, Runtime, Slot, Status};
 
-    pub(super) struct WindowsBackend;
+    pub(crate) struct WindowsBackend;
 
     impl BackendError for Status {
         fn safe_status(&self) -> &'static str {
@@ -530,7 +530,43 @@ mod windows_backend {
     target_env = "msvc",
     feature = "gamepad-lvh-experimental"
 ))]
-pub type WindowsSink = WorkerSink<windows_backend::WindowsBackend>;
+pub(crate) type NativeSink = WorkerSink<windows_backend::WindowsBackend>;
+
+#[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+pub(crate) type NativeSink = WorkerSink<MacBackend>;
+
+#[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+pub(crate) struct MacBackend;
+
+#[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+impl BackendError for std::io::Error {
+    fn safe_status(&self) -> &'static str {
+        "ojd-unavailable"
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+impl DeviceBackend for MacBackend {
+    type Runtime = ();
+    type Slot<'a> = golive_platform_macos::gamepad::Slot;
+    type Error = std::io::Error;
+    fn create_runtime() -> Result<(), Self::Error> {
+        golive_platform_macos::gamepad::check_service()
+    }
+    fn create_slot(_: &()) -> Result<Self::Slot<'_>, Self::Error> {
+        golive_platform_macos::gamepad::Slot::open()
+    }
+    fn submit(slot: &mut Self::Slot<'_>, state: ControllerState) -> Result<(), Self::Error> {
+        slot.submit(state.buttons, state.axes, state.triggers)
+    }
+    fn neutralize(slot: &mut Self::Slot<'_>) -> Result<(), Self::Error> {
+        slot.submit(0, [0; 4], [0; 2])
+    }
+    fn close(_: &mut Self::Slot<'_>) -> Result<(), Self::Error> {
+        // Worker drops the slot immediately after close.
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {

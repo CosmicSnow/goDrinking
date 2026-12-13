@@ -46,6 +46,28 @@ describe("viewer gamepad normalization and capture", () => {
     expect(normalizeGamepad(pad({ buttons: [] }))).toBeNull();
   });
 
+  it("neutralizes after an in-flight write on unplug without replaying queued input", async () => {
+    const clock = new Clock();
+    let device: Gamepad | null = pad();
+    const writes: number[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((done) => { release = done; });
+    startGamepadCapture({
+      index: 0, verifiedLease: () => "grant", getGamepads: () => [device],
+      visible: () => true, focused: () => true, scheduler: clock, neutralOnStop: true,
+      send: async (s) => { writes.push(s.buttons); await pending; },
+    });
+    clock.tick();
+    clock.tick();
+    device = null;
+    clock.tick();
+    expect(writes).toHaveLength(1);
+    release();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(writes).toEqual([normalizeGamepad(pad())!.buttons, 0]);
+  });
+
   it("gates capture, bounds sends, coalesces bursts, and stops closed on lease/focus/device changes", async () => {
     const clock = new Clock();
     let device: Gamepad | null = pad();

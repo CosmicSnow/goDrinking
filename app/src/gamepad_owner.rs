@@ -1,7 +1,6 @@
 //! App-side, single-share owner for core's guarded gamepad session.
 //!
-//! This file is deliberately not exported or wired into the app. Future
-//! wiring must create the owner for an H.264 private share before offer
+//! Create the owner for an H.264 private share before offer
 //! creation, register each locally attested `HostChannels` with its exact
 //! `Fence`, and stop it as part of that share's teardown. Registration transfers
 //! the owned channel; the caller must attest the exact fence is still current
@@ -60,9 +59,9 @@ enum Command {
         ack: oneshot::Sender<Result<(), OwnerError>>,
     },
     /// Authoritative read-only lease check for UI snapshots. Never mutates.
-    HasLease {
+    PlayerStatus {
         fence: Fence,
-        ack: oneshot::Sender<bool>,
+        ack: oneshot::Sender<(bool, bool)>,
     },
     Stop {
         ack: Option<oneshot::Sender<()>>,
@@ -181,15 +180,17 @@ impl GamepadOwner {
         self.await_response(response).await?
     }
 
-    /// Authoritative read-only check: true only while the exact fence holds
-    /// an active lease. Never grants, revokes, or creates registrations; a
-    /// stopped owner reports `Stopped` so snapshots fail closed.
+    #[cfg(test)]
     pub async fn has_lease(&self, fence: Fence) -> Result<bool, OwnerError> {
+        self.player_status(fence).await.map(|(_, granted)| granted)
+    }
+
+    pub async fn player_status(&self, fence: Fence) -> Result<(bool, bool), OwnerError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(OwnerError::Stopped);
         }
         let (ack, response) = oneshot::channel();
-        self.enqueue(Command::HasLease { fence, ack })?;
+        self.enqueue(Command::PlayerStatus { fence, ack })?;
         match tokio::time::timeout(COMMAND_TIMEOUT, response).await {
             Ok(Ok(granted)) => Ok(granted),
             Ok(Err(_)) => Err(OwnerError::Stopped),
@@ -319,11 +320,6 @@ async fn owner_loop<S: ActionSink>(
     // Exact replay protection is a bounded recent window. Fences are opaque;
     // no ordering is inferred and old retired IDs are eventually forgotten.
     let mut retired_fences = VecDeque::with_capacity(golive_core::gamepad::MAX_CONTROLLERS);
-    // Exact-fence active leases, tracked alongside the session mutations in
-    // this same loop so read-only snapshots stay authoritative without
-    // touching core. Every arm that can end a lease removes the fence; only
-    // a successful grant inserts it. Bounded: at most MAX_CONTROLLERS.
-    let mut granted: Vec<Fence> = Vec::new();
     let mut interval = tokio::time::interval(OWNER_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -337,13 +333,12 @@ async fn owner_loop<S: ActionSink>(
                     &mut session,
                     &mut watchers,
                     &mut retired_fences,
-                    &mut granted,
                     &stopped,
                 )
                 .await;
                 if !stopped.load(Ordering::Acquire) {
                     let _ = session.tick(Instant::now());
-                    retire_missing(&session, &mut watchers, &mut retired_fences, &mut granted);
+                    retire_missing(&session, &mut watchers, &mut retired_fences);
                 }
             }
             command = receiver.recv() => {
@@ -392,13 +387,6 @@ async fn owner_loop<S: ActionSink>(
                         if matches!(result, Err(OwnerError::Timeout)) {
                             stopped.store(true, Ordering::Release);
                         }
-                        if result.is_ok() {
-                            if !granted.contains(&fence) {
-                                granted.push(fence);
-                            }
-                        } else {
-                            granted.retain(|active| *active != fence);
-                        }
                         let _ = ack.send(result);
                     }
                     Command::Revoke { fence, ack } => {
@@ -421,7 +409,6 @@ async fn owner_loop<S: ActionSink>(
                             watchers.retain(|watcher| watcher.fence != fence);
                             retire_fence(&mut retired_fences, fence);
                         }
-                        granted.retain(|active| *active != fence);
                         let _ = ack.send(result);
                     }
                     Command::Remove { fence, ack } => {
@@ -433,17 +420,15 @@ async fn owner_loop<S: ActionSink>(
                         if result.is_ok() || session.latest(fence).is_err() {
                             retire_fence(&mut retired_fences, fence);
                         }
-                        granted.retain(|active| *active != fence);
                         let _ = ack.send(result);
                     }
-                    Command::HasLease { fence, ack } => {
-                        let _ = ack.send(granted.contains(&fence));
+                    Command::PlayerStatus { fence, ack } => {
+                        let _ = ack.send(session.player_status(fence));
                     }
                     Command::Stop { ack } => {
                         stopped.store(true, Ordering::Release);
                         let _ = session.reset();
                         watchers.clear();
-                        granted.clear();
                         if let Some(ack) = ack { let _ = ack.send(()); }
                         return;
                     }
@@ -453,14 +438,12 @@ async fn owner_loop<S: ActionSink>(
     }
     let _ = session.reset();
     watchers.clear();
-    granted.clear();
 }
 
 async fn scan_latest<S: ActionSink>(
     session: &mut GamepadSession<S>,
     watchers: &mut Vec<Watcher>,
     retired_fences: &mut VecDeque<Fence>,
-    granted: &mut Vec<Fence>,
     stopped: &AtomicBool,
 ) {
     let mut disconnected = Vec::new();
@@ -502,7 +485,6 @@ async fn scan_latest<S: ActionSink>(
         // that accepts a later grant but never forwards snapshots.
         let _ = session.disconnect(fence).await;
         watchers.retain(|watcher| watcher.fence != fence);
-        granted.retain(|active| *active != fence);
         retire_fence(retired_fences, fence);
     }
 }
@@ -514,7 +496,6 @@ fn retire_missing<S: ActionSink>(
     session: &GamepadSession<S>,
     watchers: &mut Vec<Watcher>,
     retired_fences: &mut VecDeque<Fence>,
-    granted: &mut Vec<Fence>,
 ) {
     let missing: Vec<_> = watchers
         .iter()
@@ -523,7 +504,6 @@ fn retire_missing<S: ActionSink>(
         .collect();
     for fence in missing {
         watchers.retain(|watcher| watcher.fence != fence);
-        granted.retain(|active| *active != fence);
         retire_fence(retired_fences, fence);
     }
 }
@@ -555,8 +535,8 @@ fn respond_stopped(command: Command) {
         Command::Grant { ack, .. } => {
             let _ = ack.send(Err(OwnerError::Stopped));
         }
-        Command::HasLease { fence: _, ack } => {
-            let _ = ack.send(false);
+        Command::PlayerStatus { .. } => {
+            // Drop the reply so callers see Stopped rather than a stale status.
         }
         Command::Stop { ack } => {
             if let Some(ack) = ack {
@@ -891,6 +871,8 @@ mod tests {
         assert!(!owner.has_lease(unknown).await.unwrap());
 
         owner.grant(a).await.unwrap();
+        assert!(owner.grant(a).await.is_err());
+        assert_eq!(owner.player_status(a).await.unwrap(), (true, true));
         assert!(owner.has_lease(a).await.unwrap());
         assert!(!owner.has_lease(b).await.unwrap());
 

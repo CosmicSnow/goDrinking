@@ -713,6 +713,15 @@ impl Sender {
     /// a full inbox is typed [`StreamError::Backpressure`], never silent
     /// loss. A failed worker surfaces its typed codec error instead.
     pub fn send_frame(&self, i420: &[u8]) -> Result<(), StreamError> {
+        self.enqueue_frame(std::borrow::Cow::Borrowed(i420))
+    }
+
+    /// Capture owns the packed buffer; move it directly to the encoder.
+    pub fn send_owned_frame(&self, i420: Vec<u8>) -> Result<(), StreamError> {
+        self.enqueue_frame(std::borrow::Cow::Owned(i420))
+    }
+
+    fn enqueue_frame(&self, i420: std::borrow::Cow<'_, [u8]>) -> Result<(), StreamError> {
         if i420.len() != self.want {
             return Err(StreamError::Codec(CodecError::InvalidBuffer));
         }
@@ -723,7 +732,7 @@ impl Sender {
             return Err(StreamError::Closed);
         }
         let inbox = self.inbox.as_ref().ok_or(StreamError::Closed)?;
-        match inbox.try_send(i420.to_vec()) {
+        match inbox.try_send(i420.into_owned()) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(_)) => Err(StreamError::Backpressure),
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(StreamError::Closed),
@@ -765,7 +774,7 @@ impl Sender {
 /// never unbounded), and verified fixed-dim planes land on a cap-2 outbox.
 pub struct Receiver {
     core: EndpointCore,
-    frames: tokio::sync::mpsc::Receiver<DecodedFrame>,
+    frames: Option<tokio::sync::mpsc::Receiver<DecodedFrame>>,
     read_task: Option<tokio::task::JoinHandle<()>>,
     packet_tx: Option<std::sync::mpsc::SyncSender<Vec<Vec<u8>>>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -972,7 +981,7 @@ impl Receiver {
                 counters,
                 event_tx,
             },
-            frames: frame_rx,
+            frames: Some(frame_rx),
             read_task: Some(read_task),
             packet_tx: Some(packet_tx),
             worker: Some(worker),
@@ -1047,12 +1056,18 @@ impl Receiver {
     /// Next verified decoded frame at the fixed config dims, or `None` once
     /// the stream is stopped and drained.
     pub async fn recv_frame(&mut self) -> Option<DecodedFrame> {
-        self.frames.recv().await
+        self.frames.as_mut()?.recv().await
     }
 
     /// Non-blocking drain of the cap-2 outbox.
     pub fn try_recv_frame(&mut self) -> Option<DecodedFrame> {
-        self.frames.try_recv().ok()
+        self.frames.as_mut()?.try_recv().ok()
+    }
+
+    /// Move the single consumer to the presenter so it can await frames
+    /// without blocking trickle ICE or teardown on the signaling mutex.
+    pub fn take_frames(&mut self) -> Option<tokio::sync::mpsc::Receiver<DecodedFrame>> {
+        self.frames.take()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1596,8 +1611,8 @@ mod tests {
         let (host_tx, _host_rx) = mpsc::unbounded_channel();
         let mut sender =
             Sender::start_profiled(host_route, profile_reject_backend(), profile, host_tx)
-            .await
-            .unwrap();
+                .await
+                .unwrap();
         let offer = sender.offer().await.unwrap();
         let malformed = "not-an-sdp".to_owned();
         let missing = offer.replace(&profile.fmtp(), "version=2;width=960;height=540");
@@ -1658,10 +1673,14 @@ mod tests {
         )
         .await
         .expect("sender");
-        let mut receiver =
-            Receiver::start(view_route, round_trip_backend(), test_config(), receiver_events)
-                .await
-                .expect("receiver");
+        let mut receiver = Receiver::start(
+            view_route,
+            round_trip_backend(),
+            test_config(),
+            receiver_events,
+        )
+        .await
+        .expect("receiver");
         // Offer carries the native private-MIME proof both ways.
         let offer = sender.offer().await.expect("offer");
         assert!(offer.contains(PROTO_SDP_TOKEN));

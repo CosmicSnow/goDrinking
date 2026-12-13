@@ -1,7 +1,10 @@
-#![cfg(all(feature = "pyrowave-experimental", target_os = "macos"))]
+#![cfg(all(
+    feature = "pyrowave-experimental",
+    any(target_os = "macos", target_os = "windows")
+))]
 //! Experimental PyroWave app loopback over real WSS signaling (direct
-//! rooms, loopback only). Requires the `pyrowave-experimental` feature on
-//! macOS plus the pinned native Metal checkout at build time and its dylib
+//! rooms, loopback only). Requires the `pyrowave-experimental` feature and
+//! the native codec (Windows Vulkan DLL or macOS Metal dylib). On macOS put the dylib
 //! on `DYLD_LIBRARY_PATH` at runtime:
 //!
 //! ```sh

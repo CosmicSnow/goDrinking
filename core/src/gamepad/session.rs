@@ -222,6 +222,17 @@ impl<S: ActionSink> GamepadSession<S> {
         Ok(true)
     }
 
+    /// A connected video link alone does not imply a usable input channel.
+    pub fn player_status(&self, fence: Fence) -> (bool, bool) {
+        let Some(index) = self.watcher_slot(fence) else {
+            return (false, false);
+        };
+        let ready = self.watchers[index]
+            .as_ref()
+            .is_some_and(|c| c.input_is_open());
+        (ready, self.active_leases[index].is_some())
+    }
+
     /// Clone the registered channel's bounded latest-value receiver for the
     /// caller's event loop. No polling loop is created by this coordinator.
     pub fn latest(

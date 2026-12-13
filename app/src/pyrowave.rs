@@ -8,22 +8,30 @@ pub const HEIGHT: u32 = 360;
 pub const FPS: u32 = 30;
 pub const FRAME_BUDGET_BYTES: usize = 96 * 1024;
 pub const PRIVATE_MIME_V1: &str = "video/x-godrinking-pyrowave";
+pub const NATIVE: bool = cfg!(all(
+    feature = "pyrowave-experimental",
+    any(
+        target_os = "macos",
+        all(
+            target_os = "windows",
+            target_env = "msvc",
+            target_arch = "x86_64"
+        )
+    )
+));
 
 pub fn capabilities(direct_room: bool) -> crate::VideoCodecCapabilities {
-    // Enabled exclusively for the guarded macOS feature path: the adapter
-    // hooks below are proven, but product exposure stays limited to direct
-    // rooms on macOS with the experimental feature. Everything else keeps
-    // the previous typed reason.
     let reason = if !cfg!(feature = "pyrowave-experimental") {
         Some("PyroWave experimental feature is disabled")
-    } else if !cfg!(target_os = "macos") {
-        Some("PyroWave is supported only on macOS")
+    } else if !NATIVE {
+        Some("PyroWave requires macOS or Windows x64 MSVC")
     } else if !direct_room {
         Some("PyroWave requires a guarded direct room")
     } else {
         None
     };
     crate::VideoCodecCapabilities {
+        gamepad_transport: direct_room && cfg!(feature = "gamepad-transport"),
         h264: true,
         pyrowave: reason.is_none(),
         pyrowave_reason: reason,
@@ -47,9 +55,7 @@ pub fn validate_requested_codec(codec: Option<&str>) -> Result<(), &'static str>
         // Admission only: the share command enforces the explicit native
         // source list (synthetic/display/window, plus the test/private
         // fixture) on direct-room macOS before anything is built.
-        "pyrowave" if cfg!(feature = "pyrowave-experimental") && cfg!(target_os = "macos") => {
-            Ok(())
-        }
+        "pyrowave" if NATIVE => Ok(()),
         "pyrowave" => Err("PyroWave experimental app streaming is not available yet"),
         _ => Err("unsupported video codec"),
     }
@@ -143,7 +149,7 @@ mod tests {
         assert!(validate_requested_codec(Some("h264")).is_ok());
         assert!(validate_requested_codec(Some("other")).is_err());
         // Without the experimental macOS feature the gate stays closed.
-        if !(cfg!(feature = "pyrowave-experimental") && cfg!(target_os = "macos")) {
+        if !NATIVE {
             assert!(validate_requested_codec(Some("pyrowave")).is_err());
             for direct in [false, true] {
                 let caps = capabilities(direct);
@@ -467,6 +473,11 @@ pub mod bridge {
         golive_platform_macos::pyrowave::backend()
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn native_backend() -> Backend {
+        golive_platform_windows::pyrowave::backend()
+    }
+
     /// Deterministic packed-I420 synthetic frame: luma gradient plus a
     /// per-frame brightness shift, a bouncing bright block, and a bottom
     /// counter bar (changing every frame); flat neutral chroma. Byte 0
@@ -708,6 +719,12 @@ pub mod bridge {
             let dropped = Arc::clone(&self.dropped_frames);
             let profile = self.profile;
             self.start_feed_task(profile, move || match latest_cpu_frame(&frames, &dropped) {
+                CaptureRead::Frame(frame)
+                    if frame.w == profile.width() as usize
+                        && frame.h == profile.height() as usize =>
+                {
+                    FeedPoll::Frame(frame.data)
+                }
                 CaptureRead::Frame(frame) => match fit_i420_letterbox_for(
                     &frame,
                     profile.width() as usize,
@@ -767,12 +784,16 @@ pub mod bridge {
                         }
                     };
                     let sender = inner.lock().await;
-                    match sender.send_frame(&frame) {
+                    match sender.send_owned_frame(frame) {
                         Ok(()) => {}
                         Err(StreamError::Backpressure) => {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            let _ = task_events
+                                .send(StreamEvent::Error("pyrowave sender closed".into()));
+                            break;
+                        }
                     }
                 }
                 run.store(false, Ordering::Release);
@@ -889,6 +910,10 @@ pub mod bridge {
         /// share the viewer lock stay deadlock-free while ICE negotiates.
         pub fn try_recv_frame(&mut self) -> Option<DecodedFrame> {
             self.inner.try_recv_frame()
+        }
+
+        pub fn take_frames(&mut self) -> Option<mpsc::Receiver<DecodedFrame>> {
+            self.inner.take_frames()
         }
 
         /// Next frame already converted for the existing presenter/counter

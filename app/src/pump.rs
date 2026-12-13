@@ -1115,7 +1115,7 @@ async fn on_watch(
     // Any failure (central room, unarmed, already attached, owner full) is
     // logged and the watch proceeds video-only — a fifth watcher's media
     // is never dropped for input.
-    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    #[cfg(feature = "gamepad-transport")]
     if direct {
         if let Some(owner) = crate::gamepad_control::gamepad_host_owner(&state) {
             let attached = publisher.lock().await.attach_gamepad_channels(fence).await;
@@ -1215,11 +1215,9 @@ async fn on_watch_pyrowave(
         Err(_) => return,
     };
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    // Native backend only exists on macOS; the share gate already refused
-    // everywhere else, so this is unreachable off-macOS by construction.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let backend = Some(crate::pyrowave::bridge::native_backend());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let backend: Option<crate::pyrowave::bridge::Backend> = None;
     let Some(backend) = backend else {
         return;
@@ -1620,10 +1618,10 @@ async fn on_unwatch(state: &Arc<AppState>, watcher: &str) {
             Err(_) => None,
         }
     };
-    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    #[cfg(feature = "gamepad-transport")]
     let mut gamepad_fence: Option<Fence> = None;
     if let Some(mut session) = session {
-        #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+        #[cfg(feature = "gamepad-transport")]
         {
             gamepad_fence = Some(session.owner_fence);
         }
@@ -1647,7 +1645,7 @@ async fn on_unwatch(state: &Arc<AppState>, watcher: &str) {
     }
     // Production gamepad teardown: same exact-fence removal from the
     // provisioned owner. Unknown fences are refused, never cross-wired.
-    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    #[cfg(feature = "gamepad-transport")]
     if let Some(fence) = gamepad_fence {
         if let Some(owner) = state
             .inner
@@ -2081,12 +2079,13 @@ async fn on_host_pyrowave_envelope(
     peer_ip: Option<std::net::IpAddr>,
     direct: bool,
 ) {
-    let (publisher, ready) = {
-        let inner = match state.inner.lock() {
+    let me = own_member_id(state).unwrap_or_default();
+    let publisher = {
+        let mut inner = match state.inner.lock() {
             Ok(inner) => inner,
             Err(_) => return,
         };
-        let Some(session) = inner.pyrowave_publishers.get(watcher) else {
+        let Some(session) = inner.pyrowave_publishers.get_mut(watcher) else {
             return;
         };
         if !current(&session.wire, payload) {
@@ -2095,7 +2094,25 @@ async fn on_host_pyrowave_envelope(
         if direct && (session.direct_peer.is_none() || session.direct_peer != peer_ip) {
             return;
         }
-        (Arc::clone(&session.publisher), session.remote_ready)
+        // Decide and enqueue under the same lock. An answer must not drain
+        // between the readiness check and insertion, nor may a re-watch
+        // inherit a candidate addressed to the previous attempt.
+        if matches!(payload.kind, EnvelopeKind::Candidate) && !session.remote_ready {
+            if let Some(candidate) = payload.candidate.clone() {
+                queue_pending(
+                    &mut session.pending_remote,
+                    PendingCandidate {
+                        candidate,
+                        wire: session.wire.clone(),
+                        ip: peer_ip,
+                        from: watcher.to_owned(),
+                        to: me,
+                    },
+                );
+            }
+            return;
+        }
+        Arc::clone(&session.publisher)
     };
     match payload.kind {
         EnvelopeKind::Answer => {
@@ -2110,7 +2127,6 @@ async fn on_host_pyrowave_envelope(
                     return;
                 }
                 let direct = state.in_direct_room();
-                let me = own_member_id(state).unwrap_or_default();
                 let (pending, feed) = {
                     let mut inner = match state.inner.lock() {
                         Ok(inner) => inner,
@@ -2118,6 +2134,11 @@ async fn on_host_pyrowave_envelope(
                     };
                     match inner.pyrowave_publishers.get_mut(watcher) {
                         Some(session) => {
+                            if !Arc::ptr_eq(&publisher, &session.publisher)
+                                || !current(&session.wire, payload)
+                            {
+                                return;
+                            }
                             session.remote_ready = true;
                             // Exactly one feed start per link: the first
                             // answer wins. Synthetic links run the generator;
@@ -2157,39 +2178,11 @@ async fn on_host_pyrowave_envelope(
         }
         EnvelopeKind::Candidate => {
             if let Some(candidate) = payload.candidate.clone() {
-                if ready {
-                    let publisher = {
-                        let inner = match state.inner.lock() {
-                            Ok(inner) => inner,
-                            Err(_) => return,
-                        };
-                        match inner.pyrowave_publishers.get(watcher) {
-                            Some(session) => Arc::clone(&session.publisher),
-                            None => return,
-                        }
-                    };
-                    let _ = publisher
-                        .lock()
-                        .await
-                        .add_remote_candidate(&candidate)
-                        .await;
-                } else {
-                    let me = own_member_id(state).unwrap_or_default();
-                    if let Ok(mut inner) = state.inner.lock() {
-                        if let Some(session) = inner.pyrowave_publishers.get_mut(watcher) {
-                            queue_pending(
-                                &mut session.pending_remote,
-                                PendingCandidate {
-                                    candidate,
-                                    wire: session.wire.clone(),
-                                    ip: peer_ip,
-                                    from: watcher.to_owned(),
-                                    to: me,
-                                },
-                            );
-                        }
-                    }
-                }
+                let _ = publisher
+                    .lock()
+                    .await
+                    .add_remote_candidate(&candidate)
+                    .await;
             }
         }
         EnvelopeKind::IceComplete => {
@@ -2249,9 +2242,9 @@ async fn on_viewer_pyrowave_offer(
         Ok(guard) => std::sync::Arc::new(guard),
         Err(_) => return,
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let backend = Some(crate::pyrowave::bridge::native_backend());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let backend: Option<crate::pyrowave::bridge::Backend> = None;
     let Some(backend) = backend else {
         return;
@@ -2524,33 +2517,20 @@ fn spawn_pyro_present(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let presented = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        loop {
-            // Never hold the viewer lock across an await: try_lock plus the
-            // non-blocking drain keeps trickle ingest (which needs the same
-            // lock) deadlock-free while ICE is still negotiating. Teardown
-            // aborts this task and flips `alive`; either ends the loop.
-            let decoded = viewer
-                .try_lock()
-                .ok()
-                .and_then(|mut viewer| viewer.try_recv_frame());
-            match decoded {
-                Some(decoded) => {
-                    if !alive.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let non_black = crate::pyrowave::bridge::is_non_black_for(&decoded, profile);
-                    if let Ok(frame) = crate::pyrowave::bridge::to_presented_for(&decoded, profile)
-                    {
-                        push_present_frame(&state, &host, &title, &presented, frame, &alive);
-                    }
-                    bump_frame(&state, non_black);
-                }
-                None => {
-                    if !alive.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+        let Some(mut frames) = viewer.lock().await.take_frames() else {
+            return;
+        };
+        drop(viewer);
+        while let Some(decoded) = frames.recv().await {
+            if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            // Outbox capacity is two. Skip a stale picture after a slow blit.
+            let decoded = frames.try_recv().unwrap_or(decoded);
+            if let Ok(frame) = crate::pyrowave::bridge::to_presented_for(&decoded, profile) {
+                let non_black = crate::pyrowave::bridge::is_non_black_for(&decoded, profile);
+                push_present_frame(&state, &host, &title, &presented, frame, &alive);
+                bump_frame(&state, non_black);
             }
         }
     })
@@ -3017,7 +2997,7 @@ async fn on_viewer_envelope(
     // same guarded PC, before the answer. Attaches only when the viewer
     // opted in via diagnostics or production; anything else (central,
     // unarmed, already attached) keeps the media-only path.
-    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    #[cfg(feature = "gamepad-transport")]
     if direct && crate::gamepad_control::gamepad_viewer_opted_in(&state) {
         let attached = {
             let inner = match state.inner.lock() {

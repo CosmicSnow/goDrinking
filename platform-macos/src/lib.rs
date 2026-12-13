@@ -42,6 +42,8 @@
 mod audio;
 mod camera;
 #[cfg(target_os = "macos")]
+pub mod gamepad;
+#[cfg(target_os = "macos")]
 pub mod network;
 #[cfg(all(feature = "pyrowave-experimental", target_os = "macos"))]
 pub mod pyrowave;

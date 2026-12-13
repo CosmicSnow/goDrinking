@@ -170,7 +170,7 @@ echo "local-pyrowave: bundling experimental unsigned .app (no publish/notarize)"
   PYROWAVE_METAL_INCLUDE="$SRC/metal" \
   PYROWAVE_METAL_LIB_DIR="$METAL_BUILD" \
   CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo tauri build \
-  --features pyrowave-experimental --bundles app --no-sign --ci \
+  --features pyrowave-experimental,gamepad-ojd --bundles app --no-sign --ci \
   --config "$TMP/tauri-config.json" -- --locked)
 
 BUNDLE="$TAURI_BUNDLE"

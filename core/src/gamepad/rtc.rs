@@ -300,6 +300,7 @@ pub struct ViewerChannels {
     // Short synchronous critical sections make Drop able to clear the grant
     // atomically without spawning cleanup work.
     active: Arc<Mutex<Option<Lease>>>,
+    grants: watch::Receiver<Option<Lease>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -307,6 +308,7 @@ impl ViewerChannels {
     pub fn attach(pc: &Arc<RTCPeerConnection>) -> Self {
         let (control_tx, control) = watch::channel(None);
         let (input_tx, input) = watch::channel(None);
+        let (grant_tx, grants) = watch::channel(None);
         let seen = Arc::new(AtomicU8::new(0));
         let active = Arc::new(Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
@@ -319,6 +321,7 @@ impl ViewerChannels {
             let closed = callback_closed.clone();
             let control_tx = control_tx.clone();
             let input_tx = input_tx.clone();
+            let grant_tx = grant_tx.clone();
             Box::pin(async move {
                 let (bit, tx) = match channel.label() {
                     CONTROL_LABEL => (1, control_tx),
@@ -333,9 +336,11 @@ impl ViewerChannels {
                     return;
                 }
                 if channel.label() == CONTROL_LABEL {
+                    let updates = grant_tx.clone();
                     let callback_active = active.clone();
                     let callback_closed = closed.clone();
                     channel.on_message(Box::new(move |message| {
+                        let updates = updates.clone();
                         let active = callback_active.clone();
                         let closed = callback_closed.clone();
                         Box::pin(async move {
@@ -363,6 +368,7 @@ impl ViewerChannels {
                                     }
                                     Control::Revoke(_) => {}
                                 }
+                                updates.send_replace(*active);
                             }
                         })
                     }));
@@ -373,6 +379,7 @@ impl ViewerChannels {
                     close_state.store(true, Ordering::Release);
                     if let Ok(mut active) = close_active.lock() {
                         *active = None;
+                        grant_tx.send_replace(None);
                     }
                     Box::pin(async {})
                 }));
@@ -383,8 +390,13 @@ impl ViewerChannels {
             control,
             input,
             active,
+            grants,
             closed,
         }
+    }
+
+    pub fn grants(&self) -> watch::Receiver<Option<Lease>> {
+        self.grants.clone()
     }
 
     pub async fn send_snapshot(

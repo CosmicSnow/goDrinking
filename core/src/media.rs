@@ -945,20 +945,77 @@ fn scale_frame_reusing<'a>(
         &src.data[src.w * src.h..src.w * src.h + src.w * src.h / 4],
         &src.data[src.w * src.h + src.w * src.h / 4..],
     );
-    for row in 0..h {
-        for col in 0..w {
-            data[row * w + col] = sy[(row * src.h / h) * src.w + (col * src.w / w)];
-        }
+    for (row, dst) in data[..w * h].chunks_exact_mut(w).enumerate() {
+        let start = row * src.h / h * src.w;
+        scale_row(&sy[start..start + src.w], dst);
     }
     let (du, dv) = (w * h, w * h + w * h / 4);
     for row in 0..h / 2 {
-        for col in 0..w / 2 {
-            let s = (row * (src.h / 2) / (h / 2)) * (src.w / 2) + (col * (src.w / 2) / (w / 2));
-            data[du + row * (w / 2) + col] = su[s];
-            data[dv + row * (w / 2) + col] = sv[s];
-        }
+        let start = row * src.h / h * (src.w / 2);
+        let offset = row * (w / 2);
+        scale_row(
+            &su[start..start + src.w / 2],
+            &mut data[du + offset..du + offset + w / 2],
+        );
+        scale_row(
+            &sv[start..start + src.w / 2],
+            &mut data[dv + offset..dv + offset + w / 2],
+        );
     }
     scratch
+}
+
+/// Exact nearest-neighbor sampling without a division for every pixel.
+fn scale_row(src: &[u8], dst: &mut [u8]) {
+    let width = dst.len();
+    if src.len() == width {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let (step, remainder) = (src.len() / width, src.len() % width);
+    let (mut index, mut phase) = (0, 0);
+    for sample in dst {
+        *sample = src[index];
+        index += step;
+        phase += remainder;
+        if phase >= width {
+            phase -= width;
+            index += 1;
+        }
+    }
+}
+
+/// Keep the source for profile changes, reusing the resized image on idle
+/// ticks. A GPU frame supersedes any CPU still from an earlier capture mode.
+#[derive(Default)]
+struct CaptureStill {
+    source: Option<I420Frame>,
+    resized: Option<I420Frame>,
+}
+
+impl CaptureStill {
+    fn replace(&mut self, source: Option<I420Frame>) {
+        self.source = source;
+        if let Some(scratch) = self.resized.as_mut() {
+            scratch.w = 0;
+        }
+    }
+
+    fn at(&mut self, (w, h): (usize, usize)) -> Option<&I420Frame> {
+        let source = cpu_holdover_on_timeout(self.source.as_ref())?;
+        if (source.w, source.h) == (w, h) {
+            return Some(source);
+        }
+        let scratch = self.resized.get_or_insert_with(|| I420Frame {
+            w: 0,
+            h: 0,
+            data: vec![],
+        });
+        if (scratch.w, scratch.h) != (w, h) {
+            scale_frame_reusing(source, w, h, scratch);
+        }
+        Some(scratch)
+    }
 }
 
 /// Capture silence is not a new picture. Repeat the last CPU frame when we
@@ -3152,7 +3209,7 @@ fn encode_loop(
     // dims they actually built, so converged sizes (software fit / hardware
     // step-down) never rebuild. Cleared on every applied reconfig.
     let mut retarget_cache: Option<((usize, usize), (usize, usize))> = None;
-    let mut ext_last: Option<I420Frame> = None;
+    let mut ext_last = CaptureStill::default();
     let mut scaled = I420Frame {
         w: 0,
         h: 0,
@@ -3264,12 +3321,8 @@ fn encode_loop(
                 received
             } {
                 Ok(ExternalFrame::Cpu(frame)) => {
-                    ext_last = Some(frame);
-                    let needed = encode_target_for_frame(
-                        ext_last.as_ref().unwrap().w,
-                        ext_last.as_ref().unwrap().h,
-                        &profile,
-                    );
+                    let needed = encode_target_for_frame(frame.w, frame.h, &profile);
+                    ext_last.replace(Some(frame));
                     try_retarget_encoder(
                         &mut encoder,
                         &mut target,
@@ -3282,16 +3335,12 @@ fn encode_loop(
                         needed,
                         &mut retarget_cache,
                     );
-                    PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(
-                        ext_last.as_ref().unwrap(),
-                        target.0,
-                        target.1,
-                        &mut scaled,
-                    )))
+                    PendingFrame::Cpu(Cow::Borrowed(ext_last.at(target).expect("fresh CPU frame")))
                 }
                 // Retained GPU buffer: ownership moves into the encode
                 // step (submit or convert); a drop there releases it.
                 Ok(ExternalFrame::Gpu(gpu)) => {
+                    ext_last.replace(None);
                     let needed = encode_target_for_frame(gpu.w as usize, gpu.h as usize, &profile);
                     try_retarget_encoder(
                         &mut encoder,
@@ -3307,19 +3356,12 @@ fn encode_loop(
                     );
                     PendingFrame::Gpu(gpu)
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    match cpu_holdover_on_timeout(ext_last.as_ref()) {
-                        Some(last) => PendingFrame::Cpu(Cow::Borrowed(scale_frame_reusing(
-                            last,
-                            target.0,
-                            target.1,
-                            &mut scaled,
-                        ))),
-                        None => {
-                            continue;
-                        }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => match ext_last.at(target) {
+                    Some(last) => PendingFrame::Cpu(Cow::Borrowed(last)),
+                    None => {
+                        continue;
                     }
-                }
+                },
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = event_tx.send(MediaEvent::Error(format!(
                         "screen source ended ({})",
@@ -4795,6 +4837,40 @@ mod tests {
             scale_frame_reusing(&next, 4, 2, &mut scratch).data.as_ptr(),
             next.data.as_ptr()
         );
+    }
+
+    #[test]
+    fn scale_row_preserves_sampling_for_fractional_ratios() {
+        for size in 1..=64 {
+            let src: Vec<_> = (0..size as u8).collect();
+            for width in 1..=64 {
+                let mut out = vec![0; width];
+                scale_row(&src, &mut out);
+                for (i, value) in out.iter().enumerate() {
+                    assert_eq!(*value, src[i * size / width]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_still_resizes_from_original_and_never_replays_before_gpu() {
+        let mut still = CaptureStill::default();
+        still.replace(Some(I420Frame {
+            w: 4,
+            h: 2,
+            data: (0..12).collect(),
+        }));
+        assert_eq!(still.at((2, 2)).unwrap().data, [0, 2, 4, 6, 8, 10]);
+        assert_eq!(still.at((4, 2)).unwrap().data[1], 1);
+        still.replace(Some(I420Frame {
+            w: 4,
+            h: 2,
+            data: vec![83; 12],
+        }));
+        assert_eq!(still.at((2, 2)).unwrap().data, [83; 6]);
+        still.replace(None);
+        assert!(still.at((2, 2)).is_none());
     }
 
     #[test]

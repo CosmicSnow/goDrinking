@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from "react";
 import { version as APP_VERSION } from "../package.json";
 import { StreamPlayer } from "./StreamPlayer";
+import { ViewerGamepad } from "./ViewerGamepad";
 import { PlayTogether, type PlayTogetherWatcher } from "./PlayTogether";
 import { PreviewPlayer, SelfViewPlayer, useAppFocus } from "./PreviewPlayer";
 import { isTauri, playerMuteAll, previewStop } from "./api";
@@ -1741,6 +1742,9 @@ export function RoomScreen(props: RoomProps) {
           ) : null}
           {!mock && directRoom && sharing && gamepad ? (
             <PlayTogether {...gamepad} />
+          ) : null}
+          {!mock && directRoom && videoCaps?.gamepad_transport && watching.length > 0 ? (
+            <ViewerGamepad key={roomCode} hosts={sharingMembers.filter((m) => watchingSet.has(m.id))} />
           ) : null}
           {mock ? (
             <span

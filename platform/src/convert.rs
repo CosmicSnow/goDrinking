@@ -46,6 +46,31 @@ impl std::error::Error for ConvertError {}
 /// Converts one BGRA frame to planar I420 (4:2:0, limited-range BT.709).
 /// Dimensions must be even (chroma subsampling); stride-aware.
 pub fn bgra_to_i420(frame: &BgraFrame) -> Result<PlanarYuv, ConvertError> {
+    let pixels = validate_bgra(frame)?;
+    let mut y = vec![0; pixels];
+    let mut u = vec![0; pixels / 4];
+    let mut v = vec![0; pixels / 4];
+    convert_planes(frame, &mut y, &mut u, &mut v);
+    Ok(PlanarYuv {
+        w: frame.w,
+        h: frame.h,
+        y,
+        u,
+        v,
+    })
+}
+
+/// Capture and encoder share one allocation, Y followed by U then V.
+pub fn bgra_to_packed_i420(frame: &BgraFrame) -> Result<Vec<u8>, ConvertError> {
+    let pixels = validate_bgra(frame)?;
+    let mut data = vec![0; pixels + pixels / 2];
+    let (y, uv) = data.split_at_mut(pixels);
+    let (u, v) = uv.split_at_mut(pixels / 4);
+    convert_planes(frame, y, u, v);
+    Ok(data)
+}
+
+fn validate_bgra(frame: &BgraFrame) -> Result<usize, ConvertError> {
     if frame.format != PixelFormat::Bgra8888 {
         return Err(ConvertError::WrongFormat);
     }
@@ -54,15 +79,23 @@ pub fn bgra_to_i420(frame: &BgraFrame) -> Result<PlanarYuv, ConvertError> {
     if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
         return Err(ConvertError::ZeroSize);
     }
-    if frame.stride < w * 4 {
+    let row_bytes = w.checked_mul(4).ok_or(ConvertError::BufferTooShort)?;
+    if frame.stride < row_bytes {
         return Err(ConvertError::StrideTooSmall);
     }
-    if frame.data.len() < frame.stride * (h - 1) + w * 4 {
+    let required = frame
+        .stride
+        .checked_mul(h - 1)
+        .and_then(|offset| offset.checked_add(row_bytes))
+        .ok_or(ConvertError::BufferTooShort)?;
+    if frame.data.len() < required {
         return Err(ConvertError::BufferTooShort);
     }
-    let mut y = vec![0u8; w * h];
-    let mut u = vec![0u8; w * h / 4];
-    let mut v = vec![0u8; w * h / 4];
+    Ok(w * h)
+}
+
+fn convert_planes(frame: &BgraFrame, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    let (w, h) = (frame.w as usize, frame.h as usize);
     let row = |yy: usize, xx: usize| -> (i32, i32, i32) {
         let base = yy * frame.stride + xx * 4;
         (
@@ -71,12 +104,6 @@ pub fn bgra_to_i420(frame: &BgraFrame) -> Result<PlanarYuv, ConvertError> {
             frame.data[base] as i32,     // B
         )
     };
-    for yy in 0..h {
-        for xx in 0..w {
-            let (r, g, b) = row(yy, xx);
-            y[yy * w + xx] = clamp8(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8));
-        }
-    }
     for yy in (0..h).step_by(2) {
         for xx in (0..w).step_by(2) {
             let mut sr = 0i32;
@@ -84,6 +111,7 @@ pub fn bgra_to_i420(frame: &BgraFrame) -> Result<PlanarYuv, ConvertError> {
             let mut sb = 0i32;
             for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
                 let (r, g, b) = row(yy + dy, xx + dx);
+                y[(yy + dy) * w + xx + dx] = clamp8(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8));
                 sr += r;
                 sg += g;
                 sb += b;
@@ -94,13 +122,6 @@ pub fn bgra_to_i420(frame: &BgraFrame) -> Result<PlanarYuv, ConvertError> {
             v[i] = clamp8(128 + ((112 * sr - 102 * sg - 10 * sb + 512) >> 10));
         }
     }
-    Ok(PlanarYuv {
-        w: frame.w,
-        h: frame.h,
-        y,
-        u,
-        v,
-    })
 }
 
 fn clamp8(value: i32) -> u8 {
@@ -135,6 +156,23 @@ mod tests {
 
     fn mean(bytes: &[u8]) -> f64 {
         bytes.iter().map(|b| *b as u64).sum::<u64>() as f64 / bytes.len() as f64
+    }
+
+    #[test]
+    fn packed_planes_use_strided_rows_and_reject_overflow() {
+        let mut frame = solid(2, 2, 0, 0, 0);
+        frame.stride = 12;
+        frame.data.splice(8..8, [123; 4]);
+        frame.data[12..].fill(255);
+        assert_eq!(
+            bgra_to_packed_i420(&frame).unwrap(),
+            [16, 16, 235, 235, 128, 128]
+        );
+        frame.stride = usize::MAX;
+        assert_eq!(
+            bgra_to_packed_i420(&frame),
+            Err(ConvertError::BufferTooShort)
+        );
     }
 
     #[test]

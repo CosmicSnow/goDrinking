@@ -117,8 +117,10 @@ export function PlayTogether({
     setMessage("");
     try {
       await onOpen();
-    } catch {
-      setMessage("Não foi possível carregar a lista de espectadores.");
+    } catch (error) {
+      setMessage(error === "ojd unavailable"
+        ? "Abra o OpenJoystickDriver, confira as permissões e atualize a lista."
+        : "Não foi possível carregar a lista de espectadores.");
     } finally {
       setBusyAll(false);
     }
@@ -135,6 +137,8 @@ export function PlayTogether({
         <div className="play-together-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
           <section ref={dialog} className="play-together-dialog" role="dialog" aria-modal="true" aria-labelledby="play-together-title" aria-describedby="play-together-help">
             <header><div><h2 id="play-together-title">Play Together</h2><p id="play-together-help">Escolha quem pode usar o recurso. Novos espectadores não recebem acesso automaticamente.</p></div><button type="button" className="play-together-close" aria-label="Fechar" onClick={close}>×</button></header>
+            <p>Ative antes de os jogadores entrarem na transmissão H.264. Quem já assistia precisa voltar a assistir. Peça que cliquem em “Enviar controle” antes de autorizar.</p>
+            <button type="button" disabled={busyAll || busyIds.size > 0} onClick={() => void openPanel()}>Atualizar espectadores</button>
             <PlayTogetherWatcherRows watchers={watchers} busyIds={busyIds} busyAll={busyAll || pending} onToggle={(id, grant) => void runOne(id, grant)} />
             <footer><p role="status" aria-live="polite">{message}</p><button type="button" disabled={blocked || busyAll || busyIds.size > 0 || !eligible.length} onClick={() => void grantSnapshot()}>{busyAll ? "Autorizando…" : "Autorizar todos"}</button></footer>
           </section>

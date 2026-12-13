@@ -1,5 +1,11 @@
 # changelog
 
+## v0.7.23
+
+- H.264: reutiliza a imagem redimensionada em telas estáticas e descarta a imagem CPU anterior na troca para GPU.
+- PyroWave experimental: apresentação por evento, captura sem cópia extra no tamanho do perfil e integração do adaptador Vulkan no Windows x64 MSVC.
+- Play Together em salas diretas H.264: envio consentido pelo espectador, vinculado à autorização atual, e integração opcional com o OpenJoystickDriver no Mac.
+
 ## v0.7.22
 
 - Salas privadas por VPN, controles remotos e integração experimental PyroWave para desktop.

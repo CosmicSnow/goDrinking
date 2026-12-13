@@ -12,32 +12,21 @@
 //!   behind `tokio::sync::Mutex`, the sync core behind short std locks).
 
 pub mod audio;
-/// Production gamepad command seam (capability probe, explicit provisioned
-/// consent, typed input, snapshot/grant-all roster binding). Compiled for the
-/// headless diagnostics lane and the native Windows lane; absent by default.
-/// Host popup paths are bound to Tauri in `lib.rs` (`gamepad_capability`,
-/// `gamepad_snapshot`, `gamepad_provision`, `gamepad_grant_all`,
-/// `gamepad_revoke_player`); every one rejects while the capability gate
-/// reports unsupported, and the mock entry stays Rust-only. Viewer
-/// input/focus stays a separate future API.
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+/// Shared viewer transport and host consent commands. A viewer needs no driver.
+#[cfg(feature = "gamepad-transport")]
 pub(crate) mod gamepad_control;
-/// Native Windows gamepad sink (worker + LvH backend). Compiled only on
-/// Windows/MSVC with the experimental lane enabled; referenced solely by the
-/// production provision path after explicit consent. No other host compiles
-/// this module at all.
-#[cfg(all(
-    target_os = "windows",
-    target_env = "msvc",
-    feature = "gamepad-lvh-experimental"
+/// Worker for the explicitly selected virtual controller backend.
+#[cfg(any(
+    all(target_os = "macos", feature = "gamepad-ojd"),
+    all(
+        target_os = "windows",
+        target_env = "msvc",
+        feature = "gamepad-lvh-experimental"
+    )
 ))]
 pub(crate) mod gamepad_host;
-/// Gamepad owner wiring (see `gamepad-diagnostics` and
-/// `gamepad-lvh-experimental` features). The diagnostic recording sink stays
-/// behind `gamepad-diagnostics`; the owner itself compiles for either lane so
-/// the provisioned native lane can use it without test hooks. Unwired builds
-/// do not compile this module at all.
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+/// The recording sink stays behind `gamepad-diagnostics`.
+#[cfg(feature = "gamepad-transport")]
 pub(crate) mod gamepad_owner;
 pub mod p2p_host;
 /// Pure bounded discovery contract and loopback-only transport tests. Not
@@ -771,6 +760,7 @@ impl std::fmt::Debug for P2pHostInfo {
 /// Codec choices exposed to clients without activating an unavailable path.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct VideoCodecCapabilities {
+    pub gamepad_transport: bool,
     pub h264: bool,
     pub pyrowave: bool,
     pub pyrowave_reason: Option<&'static str>,
@@ -914,17 +904,17 @@ struct Inner {
     /// diagnostic recording sink). `None` until explicit provisioning, which
     /// refuses unless the capability probe passes. Torn down with the share
     /// and room like the diagnostic owner, but never mixed with it.
-    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    #[cfg(feature = "gamepad-transport")]
     provisioned_gamepad: Option<Arc<gamepad_owner::GamepadOwner>>,
     /// Per-host viewer input sequence numbers for the production seam.
     /// Separate from the diagnostic counter so the lanes never share
     /// sequence space. Removed on unwatch, cleared on leave.
-    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    #[cfg(feature = "gamepad-transport")]
     gamepad_control_seq: HashMap<String, u64>,
     /// Production viewer opt-in for gamepad channel attach at answer time.
     /// Transport only: attaches channels but grants nothing and actuates
     /// nothing — sends still require a host grant on a provisioned owner.
-    #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+    #[cfg(feature = "gamepad-transport")]
     gamepad_control_viewer: bool,
 }
 
@@ -1180,11 +1170,11 @@ impl AppState {
                 gamepad_diag_viewer: false,
                 #[cfg(feature = "gamepad-diagnostics")]
                 gamepad_viewer_seq: HashMap::new(),
-                #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+                #[cfg(feature = "gamepad-transport")]
                 provisioned_gamepad: None,
-                #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+                #[cfg(feature = "gamepad-transport")]
                 gamepad_control_seq: HashMap::new(),
-                #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+                #[cfg(feature = "gamepad-transport")]
                 gamepad_control_viewer: false,
             }),
             session_log: Mutex::new(session_log::SessionLog::disabled()),
@@ -1869,7 +1859,7 @@ impl AppState {
         if let Some(owner) = gamepad_owner {
             let _ = owner.stop().await;
         }
-        #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+        #[cfg(feature = "gamepad-transport")]
         let provisioned = match self.inner.lock() {
             Ok(mut inner) => {
                 inner.gamepad_control_seq.clear();
@@ -1878,7 +1868,7 @@ impl AppState {
             }
             Err(_) => return Err("state lock poisoned".to_string()),
         };
-        #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+        #[cfg(feature = "gamepad-transport")]
         if let Some(owner) = provisioned {
             let _ = owner.stop().await;
         }
@@ -2002,8 +1992,8 @@ impl AppState {
         profiled: bool,
     ) -> Result<(), String> {
         let _operation = self.operations.lock().await;
-        if !cfg!(target_os = "macos") {
-            return Err("pyrowave experimental share is macOS only".into());
+        if !crate::pyrowave::NATIVE {
+            return Err("pyrowave backend unavailable".into());
         }
         let request = Self::parse_pyrowave_source(source)?;
         if !self.in_direct_room() {
@@ -3271,12 +3261,12 @@ impl AppState {
         if let Some(owner) = gamepad_owner {
             let _ = owner.stop().await;
         }
-        #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+        #[cfg(feature = "gamepad-transport")]
         let provisioned = match self.inner.lock() {
             Ok(mut inner) => inner.provisioned_gamepad.take(),
             Err(_) => return Err("state lock poisoned".to_string()),
         };
-        #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+        #[cfg(feature = "gamepad-transport")]
         if let Some(owner) = provisioned {
             let _ = owner.stop().await;
         }
@@ -3732,7 +3722,7 @@ impl AppState {
             }
             #[cfg(feature = "gamepad-diagnostics")]
             inner.gamepad_viewer_seq.remove(member);
-            #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+            #[cfg(feature = "gamepad-transport")]
             inner.gamepad_control_seq.remove(member);
             session
         };
@@ -4562,6 +4552,11 @@ async fn set_audio_exclusions(
 
 #[tauri::command]
 async fn watch(state: State<'_, Arc<AppState>>, member: String) -> Result<(), String> {
+    #[cfg(feature = "gamepad-transport")]
+    if state.in_direct_room() {
+        // Negotiate transport only. Capture requires a separate viewer gesture and grant.
+        state.gamepad_viewer_arm().await?;
+    }
     let _fence = state.watch(&member).await?;
     Ok(())
 }
@@ -4582,14 +4577,40 @@ fn get_roster(state: State<'_, Arc<AppState>>) -> Vec<RosterMember> {
 }
 
 // ---------------------------------------------------------------------------
-// Play Together host gamepad (mock-approved only). Exactly the four host UI
-// paths; every one rejects through `require_gamepad_supported` before acting
-// while no product path is validated, so all mutation branches stay dormant.
-// The mock entry stays Rust-only (never bound here): no Tauri diagnostic
-// bypass. Viewer input/focus is a separate future API.
+// Host commands require a native backend. Viewer commands require the exact
+// grant on the adopted link. The mock entry stays Rust-only.
 // ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+#[cfg(feature = "gamepad-transport")]
+#[tauri::command]
+async fn gamepad_wait_grant(
+    state: State<'_, Arc<AppState>>,
+    host: String,
+) -> Result<String, String> {
+    state.gamepad_wait_grant(&host).await
+}
+
+#[cfg(feature = "gamepad-transport")]
+#[tauri::command]
+async fn gamepad_input(
+    state: State<'_, Arc<AppState>>,
+    host: String,
+    binding: String,
+    buttons: u32,
+    axes: [i16; 4],
+    triggers: [u16; 2],
+) -> Result<(), String> {
+    let input = golive_core::gamepad::ControllerState {
+        buttons,
+        axes,
+        triggers,
+    };
+    state
+        .gamepad_input_bound(&host, input, Some(&binding))
+        .await
+}
+
+#[cfg(feature = "gamepad-transport")]
 #[tauri::command]
 fn gamepad_capability(
     state: State<'_, Arc<AppState>>,
@@ -4597,7 +4618,7 @@ fn gamepad_capability(
     state.gamepad_capability_dto()
 }
 
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+#[cfg(feature = "gamepad-transport")]
 #[tauri::command]
 async fn gamepad_snapshot(
     state: State<'_, Arc<AppState>>,
@@ -4606,14 +4627,14 @@ async fn gamepad_snapshot(
     state.gamepad_snapshot().await
 }
 
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+#[cfg(feature = "gamepad-transport")]
 #[tauri::command]
 async fn gamepad_provision(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.require_gamepad_supported()?;
     state.gamepad_provision().await
 }
 
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+#[cfg(feature = "gamepad-transport")]
 #[tauri::command]
 #[allow(non_snake_case)]
 async fn gamepad_grant_all(
@@ -4627,7 +4648,7 @@ async fn gamepad_grant_all(
     state.gamepad_grant_all(snapshotIds).await
 }
 
-#[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+#[cfg(feature = "gamepad-transport")]
 #[tauri::command]
 #[allow(non_snake_case)]
 async fn gamepad_revoke_player(
@@ -4845,15 +4866,19 @@ pub fn run_with(state: Arc<AppState>) {
             unwatch,
             get_snapshot,
             get_roster,
-            #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+            #[cfg(feature = "gamepad-transport")]
+            gamepad_wait_grant,
+            #[cfg(feature = "gamepad-transport")]
+            gamepad_input,
+            #[cfg(feature = "gamepad-transport")]
             gamepad_capability,
-            #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+            #[cfg(feature = "gamepad-transport")]
             gamepad_snapshot,
-            #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+            #[cfg(feature = "gamepad-transport")]
             gamepad_provision,
-            #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+            #[cfg(feature = "gamepad-transport")]
             gamepad_grant_all,
-            #[cfg(any(feature = "gamepad-diagnostics", feature = "gamepad-lvh-experimental"))]
+            #[cfg(feature = "gamepad-transport")]
             gamepad_revoke_player,
             preview_source,
             preview_start,
