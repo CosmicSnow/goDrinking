@@ -3,6 +3,7 @@ import "./play-together.css";
 import type { GamepadCapability } from "./api";
 
 const OJD_DOWNLOAD = "https://gitlab.com/api/v4/projects/xte%2Fopenjoystickdriver%2FOpenJoystickDriver/packages/generic/OpenJoystickDriver/0%2E8%2E0/OpenJoystickDriver-0%2E8%2E0-macOS%2Edmg";
+const DRIVER_FAILURE = "Não foi possível iniciar o OpenJoystickDriver. Abra o app em Aplicativos, confira as permissões e tente autorizar de novo.";
 
 export interface PlayTogetherWatcher {
   snapshotId: string;
@@ -87,13 +88,14 @@ export function PlayTogether({
   const runOne = async (id: string, grant: boolean): Promise<void> => {
     if (blocked || busyAll || busyIds.has(id)) return;
     setBusyIds((old) => new Set(old).add(id));
-    setMessage("");
+    setMessage(grant && capability.ojd_running === false ? "Iniciando OpenJoystickDriver em segundo plano…" : "");
     try {
       await (grant ? onGrant : onRevoke)(id);
       await onRefresh();
       setMessage(grant ? "Acesso autorizado." : "Acesso removido.");
-    } catch {
-      setMessage("Não foi possível atualizar este acesso. Tente novamente.");
+    } catch (error) {
+      setMessage(error instanceof Error && error.message === "ojd unavailable"
+        ? DRIVER_FAILURE : "Não foi possível atualizar este acesso. Tente novamente.");
     } finally {
       setBusyIds((old) => { const next = new Set(old); next.delete(id); return next; });
     }
@@ -101,12 +103,12 @@ export function PlayTogether({
   const grantSnapshot = async (): Promise<void> => {
     if (blocked || busyAll || busyIds.size || !eligible.length) return;
     setBusyAll(true);
-    setMessage("");
+    setMessage(capability.ojd_running === false ? "Iniciando OpenJoystickDriver em segundo plano…" : "");
     try {
       const results = await onGrantAll([...eligible]);
       await onRefresh();
       const failures = results.filter((result) => result.error);
-      setMessage(failures.length
+      setMessage(failures.some((result) => result.error === "ojd unavailable") ? DRIVER_FAILURE : failures.length
         ? `Falha para: ${failures.map((result) => watchers.find((w) => w.snapshotId === result.snapshot_id)?.nickname ?? "espectador").join(", ")}.`
         : "Acesso autorizado para os espectadores disponíveis neste momento.");
     } catch {
@@ -160,6 +162,9 @@ export function PlayTogether({
     <>
       <button ref={trigger} type="button" className="play-together-trigger" disabled={blocked || busyAll} aria-haspopup="dialog" aria-expanded={open} onClick={() => void openPanel()}>
         Play Together
+        {capability.ojd_running !== undefined && <small className="ojd-status" data-running={capability.ojd_running}>
+          OpenJoystickDriver: {capability.ojd_running ? "em execução" : "parado"}
+        </small>}
       </button>
       {!capability.supported ? <p className="play-together-hint">{capability.reason || "Este modo não está disponível neste dispositivo."}</p> : null}
       {pending ? <p className="play-together-hint" role="status">Aguardando o estado do recurso nativo.</p> : null}
@@ -167,8 +172,11 @@ export function PlayTogether({
         <div className="play-together-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
           <section ref={dialog} className="play-together-dialog" role="dialog" aria-modal="true" aria-labelledby="play-together-title" aria-describedby="play-together-help">
             <header><div><h2 id="play-together-title">Play Together</h2><p id="play-together-help">Escolha quem pode usar o recurso. Novos espectadores não recebem acesso automaticamente.</p></div><button type="button" className="play-together-close" aria-label="Fechar" onClick={close}>×</button></header>
-            <p>Ative antes de os jogadores entrarem na transmissão. Quem já assistia precisa voltar a assistir. Peça que cliquem em “Enviar controle” antes de autorizar.</p>
-            <button type="button" disabled={busyAll || busyIds.size > 0} onClick={() => void openPanel()}>Atualizar espectadores</button>
+            {capability.ojd_running !== undefined && <p className="ojd-status" data-running={capability.ojd_running} role="status">
+              {capability.ojd_running ? "OpenJoystickDriver em execução." : "OpenJoystickDriver parado. Ao autorizar um jogador, o goDrinking vai iniciá-lo em segundo plano."}
+            </p>}
+            <p>Quem já assistia precisa voltar a assistir. Peça que cliquem em “Enviar controle” antes de autorizar.</p>
+            <button type="button" disabled={busyAll || busyIds.size > 0} onClick={() => void openPanel()}>Atualizar espectadores{capability.ojd_running !== undefined ? " e status" : ""}</button>
             <PlayTogetherWatcherRows watchers={watchers} busyIds={busyIds} busyAll={busyAll || pending} onToggle={(id, grant) => void runOne(id, grant)} />
             <footer><p role="status" aria-live="polite">{message}</p><button type="button" disabled={blocked || busyAll || busyIds.size > 0 || !eligible.length} onClick={() => void grantSnapshot()}>{busyAll ? "Autorizando…" : "Autorizar todos"}</button></footer>
           </section>

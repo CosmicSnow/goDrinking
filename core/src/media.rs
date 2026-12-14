@@ -2424,6 +2424,46 @@ fn opus_codec() -> RTCRtpCodecCapability {
     }
 }
 
+/// One independent Opus track per viewer. Closing the capture hub disconnects
+/// the queue, which must end the worker rather than spin on an empty channel.
+async fn attach_opus(
+    pc: &RTCPeerConnection,
+    stopped: &Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<EncodedAudioPacket>,
+) -> Result<(), MediaError> {
+    let track = Arc::new(TrackLocalStaticSample::new(
+        opus_codec(),
+        "audio".into(),
+        "golive".into(),
+    ));
+    pc.add_track(track.clone())
+        .await
+        .map_err(|_| MediaError::Transport("add audio track".into()))?;
+    let stop = Arc::clone(stopped);
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        use std::sync::mpsc::RecvTimeoutError;
+        while !stop.load(Ordering::Acquire) {
+            let packet = match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(packet) => packet,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let sample = Sample {
+                data: Bytes::from(packet.data),
+                timestamp: SystemTime::now(),
+                duration: packet.duration,
+                ..Default::default()
+            };
+            let _ = runtime.block_on(track.write_sample(&sample));
+        }
+    });
+    Ok(())
+}
+
 fn video_codec() -> RTCRtpCodecCapability {
     use webrtc::api::media_engine::MIME_TYPE_H264;
     RTCRtpCodecCapability {
@@ -2882,29 +2922,7 @@ impl Publisher {
             .map_err(|e| MediaError::Transport(format!("add_track: {e}")))?;
         let stopped = Arc::new(AtomicBool::new(false));
         if let Some(audio_rx) = audio_rx {
-            let track = Arc::new(TrackLocalStaticSample::new(
-                opus_codec(),
-                "audio".into(),
-                "golive".into(),
-            ));
-            pc.add_track(track.clone())
-                .await
-                .map_err(|e| MediaError::Transport(format!("add_audio_track: {e}")))?;
-            let stop = stopped.clone();
-            let runtime = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                while !stop.load(Ordering::Acquire) {
-                    let Ok(packet) = audio_rx.recv_timeout(Duration::from_millis(20)) else {
-                        continue;
-                    };
-                    let sample = Sample {
-                        data: Bytes::from(packet.data),
-                        duration: packet.duration,
-                        ..Default::default()
-                    };
-                    let _ = runtime.block_on(track.write_sample(&sample));
-                }
-            });
+            attach_opus(&pc, &stopped, audio_rx).await?;
         }
         for transceiver in pc.get_transceivers().await {
             transceiver
@@ -2983,29 +3001,7 @@ impl Publisher {
             .map_err(|e| MediaError::Transport(format!("add_track: {e}")))?;
         let stopped = Arc::new(AtomicBool::new(false));
         if let Some(audio_rx) = audio_rx {
-            let track = Arc::new(TrackLocalStaticSample::new(
-                opus_codec(),
-                "audio".into(),
-                "golive".into(),
-            ));
-            pc.add_track(track.clone())
-                .await
-                .map_err(|e| MediaError::Transport(format!("add_audio_track: {e}")))?;
-            let stop = stopped.clone();
-            let runtime = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                while !stop.load(Ordering::Acquire) {
-                    let Ok(packet) = audio_rx.recv_timeout(Duration::from_millis(20)) else {
-                        continue;
-                    };
-                    let sample = Sample {
-                        data: Bytes::from(packet.data),
-                        duration: packet.duration,
-                        ..Default::default()
-                    };
-                    let _ = runtime.block_on(track.write_sample(&sample));
-                }
-            });
+            attach_opus(&pc, &stopped, audio_rx).await?;
         }
         for transceiver in pc.get_transceivers().await {
             transceiver

@@ -1,4 +1,6 @@
 .play-together-trigger,.play-together-dialog button{font:inherit}
+.ojd-status{display:block;margin-top:4px;color:var(--amber);font-size:12px;line-height:1.4}
+.ojd-status[data-running=true]{color:var(--green)}
 .driver-guide{max-width:440px;min-width:0;padding:8px 12px;background:var(--bg3);border-radius:12px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
 .driver-guide[open]{position:fixed;inset:50% auto auto 50%;transform:translate(-50%,-50%);width:min(440px,92vw);max-height:85vh;overflow:auto;padding:20px;box-shadow:0 0 0 100vmax #000a;z-index:2}
 .driver-guide[open] summary::after{content:"Fechar";float:right;color:var(--accent)}

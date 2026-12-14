@@ -1582,11 +1582,10 @@ export function RoomScreen(props: RoomProps) {
   const [shareTab, setShareTab] = useState<"screens" | "apps" | "cameras">("screens");
   // Webcam PiP sobre a tela: id da câmera ("" = só a tela). Limpo ao fechar.
   const [comboCam, setComboCam] = useState("");
-  const [preferPyrowave, setPyrowaveSelected] = useState(false);
+  const [pyrowaveSelected, setPyrowaveSelected] = useState(false);
   const pyroReason = mock ? "Indisponível no modo navegador." : !directRoom ? "Entre em uma sala direta." :
     !videoCaps?.pyrowave ? "Requer a versão com PyroWave nos dois computadores." :
     comboCam || !isPyrowaveSource(source) ? "Escolha uma tela ou janela sem webcam." : null;
-  const pyrowaveSelected = preferPyrowave && !pyroReason;
   const [pyroWidth, setPyroWidth] = useState<number | undefined>();
   const [pyroFps, setPyroFps] = useState<number | undefined>();
   const pyroProfiles = videoCaps?.pyrowave_profiles;
@@ -2234,6 +2233,28 @@ export function RoomScreen(props: RoomProps) {
               ✕
             </button>
           </div>
+          <fieldset className="codec-choice" aria-describedby="codec-help">
+            <legend>Codec de vídeo</legend>
+            <div className="codec-grid">
+              <label className="codec-option">
+                <input type="radio" name="share-codec" checked={!pyrowaveSelected} onChange={() => setPyrowaveSelected(false)} />
+                <span><strong>H.264 <em>Padrão</em></strong><small>Para internet e grupos. Menos consumo de rede e qualidade ajustável ao vivo.</small></span>
+              </label>
+              <label className={`codec-option${pyroReason ? " unavailable" : ""}`}>
+                <input type="radio" name="share-codec" checked={pyrowaveSelected} disabled={!!pyroReason} onChange={() => setPyrowaveSelected(true)} />
+                <span><strong>PyroWave <em>Experimental</em></strong><small>{pyroReason ?? "Baixa latência em rede rápida. Um espectador, com áudio Opus."}</small></span>
+              </label>
+            </div>
+            <p id="codec-help" className="modal-note">
+              {pyrowaveSelected && pyroReason ? `${pyroReason} Ou selecione H.264 para continuar.`
+                : pyrowaveSelected ? "Os dois computadores precisam de PyroWave. O perfil é definido antes de iniciar."
+                : "Escolha a fonte e o perfil abaixo."}
+              {source === "synthetic" ? " O padrão de teste não transmite som."
+                : source.startsWith("display:") || source.startsWith("window:")
+                ? caps && !caps.app_audio.supported ? ` ${caps.app_audio.reason}` : " O áudio do sistema pode incluir outros aplicativos. Confira as exclusões na sala."
+                : ""}
+            </p>
+          </fieldset>
           <div className="tabs">
             <button
               type="button"
@@ -2450,26 +2471,10 @@ export function RoomScreen(props: RoomProps) {
               ))
             )}
           </div>
-          <fieldset className="codec-choice" aria-describedby="codec-help">
-            <legend>Codec de vídeo</legend>
-            <div className="codec-grid">
-            <label className="codec-option">
-              <input type="radio" name="share-codec" checked={!pyrowaveSelected} onChange={() => setPyrowaveSelected(false)} />
-              <span><strong>H.264 <em>Padrão</em></strong><small>Para internet e grupos. Usa menos banda e permite ajustar a qualidade ao vivo.</small></span>
-            </label>
-            <label className={`codec-option${pyroReason ? " unavailable" : ""}`}>
-              <input type="radio" name="share-codec" checked={pyrowaveSelected} disabled={!!pyroReason} onChange={() => setPyrowaveSelected(true)} />
-              <span><strong>PyroWave <em>Experimental</em></strong><small>{pyroReason ?? "Prioriza baixa latência em redes rápidas. Um espectador, sem áudio."}</small></span>
-            </label>
-            </div>
-            <p id="codec-help" className="modal-note">{pyrowaveSelected
-              ? "Os dois computadores precisam de PyroWave. Para mudar de perfil, reinicie a transmissão."
-              : "Escolha um perfil de acordo com a velocidade de envio da sua conexão."}</p>
-          </fieldset>
           {pyrowaveSelected ? (selectedPyroProfile && pyroProfiles ? <>
             <PyrowavePresets profiles={pyroProfiles} selected={selectedPyroProfile}
               onSelect={(p) => { setPyroWidth(p.width); setPyroFps(p.fps); }} />
-            <p className="modal-note">Limites de vídeo sem o tráfego adicional da rede. Para jogos, prefira 30 fps.</p>
+            <p className="modal-note">Limites de vídeo sem áudio ou tráfego adicional da rede. Para jogos, prefira 30 fps.</p>
           </> : <p className="modal-note">Perfil fixo: 640×360 · 30 fps</p>) :
             <QualityPanel {...quality} staging idPrefix="share-" />}
           <div className="modal-foot">
@@ -2502,7 +2507,7 @@ export function RoomScreen(props: RoomProps) {
                   }
                 });
               }}
-              disabled={busy || previewPending || (!pyrowaveSelected && "errors" in resolveDesired(quality))}
+              disabled={busy || previewPending || (pyrowaveSelected ? !!pyroReason : "errors" in resolveDesired(quality))}
               title={
                 previewPending
                   ? "Aguardando o preview liberar a câmera…"

@@ -134,7 +134,7 @@ fn start_window_tap(window_id: &str, tx: SyncSender<EncodedAudioPacket>) -> Resu
     }
     #[cfg(not(target_os = "windows"))]
     let _ = window_id;
-    start_tap(&[], tx)
+    start_tap(&golive_platform::default_excluded_tokens(), tx)
 }
 
 fn start_tap(excluded: &[String], tx: SyncSender<EncodedAudioPacket>) -> Result<OsTap, String> {

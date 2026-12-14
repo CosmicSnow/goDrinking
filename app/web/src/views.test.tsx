@@ -616,6 +616,8 @@ describe("RoomScreen (snapshot → markup, sem inferência)", () => {
     expect(render({ directRoom: true, source: "display:screen-1", videoCaps: { h264: true, pyrowave: true } }))
       .toContain('name="share-codec"');
     const enabled = render({ directRoom: true, source: "window:win-1", videoCaps: { h264: true, pyrowave: true } });
+    expect(enabled.indexOf('name="share-codec"')).toBeLessThan(enabled.indexOf('id="source-kind"'));
+    expect(enabled).toContain("com áudio Opus");
     expect(codecInputs(enabled)[1]).not.toContain("disabled");
     for (const source of ["camera:cam-1", "movie:/tmp/movie.mp4", "combo:display:1+camera:2"]) {
       expect(codecInputs(render({ directRoom: true, source, videoCaps: { h264: true, pyrowave: true } }))[1])

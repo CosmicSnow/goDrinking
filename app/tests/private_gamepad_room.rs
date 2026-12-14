@@ -74,14 +74,22 @@ async fn verify_neutral_pad(pyro: bool) {
     }
     wait_share_live(&room.sharer).await;
     let initial = count();
+    let initial_status = room.sharer.gamepad_status().await;
+    assert!(initial_status.supported);
+    assert!(initial_status.ojd_running.is_some());
     room.sharer
         .gamepad_provision()
         .await
-        .expect("OJD must be installed and running");
+        .expect("OJD must be installed");
     room.watcher.gamepad_viewer_arm().await.unwrap();
     room.watcher.watch(host).await.unwrap();
     wait_decoded_frames(&room.watcher, FRAME_GOAL).await;
     assert_eq!(count(), initial, "no device before consent");
+    assert_eq!(
+        room.sharer.gamepad_status().await.ojd_running,
+        initial_status.ojd_running,
+        "opening Play Together must not launch the driver"
+    );
     let rows = room.sharer.gamepad_snapshot().await.unwrap();
     assert_eq!(rows[0].member, *member);
     let result = room
@@ -90,6 +98,7 @@ async fn verify_neutral_pad(pyro: bool) {
         .await
         .unwrap();
     assert_eq!(result[0].error, None);
+    assert_eq!(room.sharer.gamepad_status().await.ojd_running, Some(true));
     let key = room.watcher.gamepad_wait_grant(host).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

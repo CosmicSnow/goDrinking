@@ -425,6 +425,7 @@ impl EndpointCore {
 /// permanently refused sends are dropped with a sanitized count so a stale
 /// frame never blocks the next one.
 pub struct Sender {
+    audio_attached: bool,
     gamepad_attempted: bool,
     offered: AtomicBool,
     core: EndpointCore,
@@ -442,6 +443,28 @@ pub struct Sender {
 const MAX_RTP_ATTEMPTS: u32 = 300;
 
 impl Sender {
+    pub async fn attach_audio(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<golive_platform::EncodedAudioPacket>,
+    ) -> Result<(), StreamError> {
+        if self.audio_attached
+            || self.offered.load(Ordering::Acquire)
+            || self.core.stopped.load(Ordering::Acquire)
+        {
+            return Err(StreamError::Negotiation("audio requires a fresh publisher"));
+        }
+        self.audio_attached = true;
+        super::attach_opus(self.pc(), &self.core.stopped, rx)
+            .await
+            .map_err(transport)?;
+        for transceiver in self.pc().get_transceivers().await {
+            transceiver
+                .set_direction(super::RTCRtpTransceiverDirection::Sendonly)
+                .await;
+        }
+        Ok(())
+    }
+
     pub async fn attach_gamepad(
         &mut self,
         fence: super::Fence,
@@ -673,6 +696,7 @@ impl Sender {
                 counters,
                 event_tx,
             },
+            audio_attached: false,
             gamepad_attempted: false,
             offered: AtomicBool::new(false),
             inbox: Some(inbox_tx),
@@ -792,10 +816,13 @@ impl Sender {
 // Receiver: guarded RTP in, verified packed I420 out
 // ---------------------------------------------------------------------------
 
+type AudioOutput = Arc<dyn Fn(&[f32]) + Send + Sync>;
+
 /// Guarded proto receiver. RTP reassembles in an async read task, native
 /// packets cross to the decode worker on a cap-1 queue (overflow counted,
 /// never unbounded), and verified fixed-dim planes land on a cap-2 outbox.
 pub struct Receiver {
+    audio_output: Arc<Mutex<Option<AudioOutput>>>,
     gamepad: Option<Arc<super::ViewerChannels>>,
     answering: AtomicBool,
     core: EndpointCore,
@@ -811,6 +838,12 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    pub fn set_audio_output(&mut self, output: AudioOutput) {
+        if !self.answering.load(Ordering::Acquire) && !self.core.stopped.load(Ordering::Acquire) {
+            *self.audio_output.lock().unwrap() = Some(output);
+        }
+    }
+
     pub fn attach_gamepad(&mut self) -> Result<(), StreamError> {
         super::ensure_gamepad_attachable(
             &self.core.route,
@@ -967,21 +1000,33 @@ impl Receiver {
         // RTP read path: reassemble native frames, hand packets to the
         // decode worker. The on_track subscription is installed here so it
         // fires for the impending remote offer's track; packets flow only
-        // after answer + trickle. Only the native video track is consumed.
+        // after answer + trickle.
         let receiver = Arc::new(std::sync::Mutex::new(
             PyrowaveReceiver::new(PAYLOAD_TYPE_PYROWAVE)
                 .map_err(|_| StreamError::Negotiation("proto payload type unavailable"))?,
         ));
-        // Exactly one negotiated video track is consumed. The announcement
-        // slot is bounded (cap 2) so stray tracks never pile up, and
-        // non-video announcements (audio-first or otherwise) are skipped:
-        // they can neither steal the receiver nor wedge it.
+        // Route Opus separately: audio can arrive before or after video.
+        // Take the callback once, without holding a mutex across RTP reads.
+        let audio_output = Arc::new(Mutex::new(None::<AudioOutput>));
+        let output = Arc::clone(&audio_output);
         let (track_slot_tx, mut track_slot_rx) =
             mpsc::channel::<Arc<webrtc::track::track_remote::TrackRemote>>(2);
         pc.on_track(Box::new(move |track, _, _| {
             let tx = track_slot_tx.clone();
+            let output = Arc::clone(&output);
             Box::pin(async move {
-                let _ = tx.try_send(track);
+                match track.kind() {
+                    super::RTPCodecType::Audio => {
+                        let callback = output.lock().unwrap().take();
+                        if let Some(callback) = callback {
+                            super::audio_read_loop(track, callback).await;
+                        }
+                    }
+                    super::RTPCodecType::Video => {
+                        let _ = tx.try_send(track);
+                    }
+                    _ => {}
+                }
             })
         }));
         let read_task = {
@@ -989,17 +1034,8 @@ impl Receiver {
             let counters = Arc::clone(&counters);
             let packet_tx = packet_tx.clone();
             tokio::spawn(async move {
-                let track = loop {
-                    match track_slot_rx.recv().await {
-                        Some(track)
-                            if track.kind()
-                                == webrtc::rtp_transceiver::rtp_codec::RTPCodecType::Video =>
-                        {
-                            break track;
-                        }
-                        Some(_) => continue,
-                        None => return,
-                    }
+                let Some(track) = track_slot_rx.recv().await else {
+                    return;
                 };
                 loop {
                     let packet = match track.read_rtp().await {
@@ -1033,6 +1069,7 @@ impl Receiver {
                 counters,
                 event_tx,
             },
+            audio_output,
             gamepad: None,
             answering: AtomicBool::new(false),
             frames: Some(frame_rx),
@@ -1630,7 +1667,10 @@ mod tests {
         let mut sender = Sender::start_profiled(host_route, profile_ok_backend(), profile, host_tx)
             .await
             .unwrap();
+        let (_tx, rx) = std::sync::mpsc::sync_channel(1);
+        sender.attach_audio(rx).await.unwrap();
         let offer = sender.offer().await.unwrap();
+        assert!(offer.contains("m=audio"));
         assert!(offer.contains("x-godrinking-pyrowave-v2/90000"));
         assert!(offer.contains(&profile.fmtp()));
         let (mut receiver, answer) =
@@ -1638,6 +1678,7 @@ mod tests {
                 .await
                 .unwrap();
         assert!(answer.contains("x-godrinking-pyrowave-v2/90000"));
+        assert!(answer.contains("opus/48000/2"));
         assert!(answer.contains(&profile.fmtp()));
         let mismatched_answer =
             answer.replace(&profile.fmtp(), "version=2;width=640;height=360;fps=30");
@@ -1737,6 +1778,15 @@ mod tests {
         )
         .await
         .expect("receiver");
+        let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(4);
+        sender.attach_audio(audio_rx).await.unwrap();
+        let audible = Arc::new(AtomicU64::new(0));
+        let received = audible.clone();
+        receiver.set_audio_output(Arc::new(move |pcm| {
+            if pcm.iter().any(|v| v.abs() > 0.01) {
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
         // Offer carries the native private-MIME proof both ways.
         let offer = sender.offer().await.expect("offer");
         assert!(offer.contains(PROTO_SDP_TOKEN));
@@ -1866,6 +1916,31 @@ mod tests {
             assert_eq!(decoded.height, H);
             assert_eq!(decoded.data, synthetic_packed(n), "byte-exact round trip");
         }
+        // The video slot has already been consumed. Opus must still be routed.
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
+        let tone: Vec<f32> = (0..960)
+            .flat_map(|i| {
+                let v = (i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 0.25;
+                [v, v]
+            })
+            .collect();
+        let mut bytes = [0; 4000];
+        for _ in 0..150 {
+            let len = encoder.encode_float(&tone, &mut bytes).unwrap();
+            let _ = audio_tx.try_send(golive_platform::EncodedAudioPacket {
+                data: bytes[..len].to_vec(),
+                duration: Duration::from_millis(20),
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if audible.load(Ordering::Relaxed) >= 3 {
+                break;
+            }
+        }
+        assert!(
+            audible.load(Ordering::Relaxed) >= 3,
+            "missing decoded Opus after video"
+        );
         // Wire evidence: one RTP timestamp step per frame, multi-packet
         // frames (raw 28800 B >> MTU over 1000 B chunks), no drops.
         let stats = sender.stats();

@@ -1,5 +1,11 @@
 # changelog
 
+## v0.7.25
+
+- PyroWave transmite áudio Opus para telas e janelas com os controles de volume e silêncio do H.264.
+- Escolha de codec no início da janela Compartilhar, antes da seleção da fonte.
+- Play Together mostra o estado do OpenJoystickDriver no Mac e inicia o serviço em segundo plano ao autorizar um jogador.
+
 ## v0.7.24
 
 - Play Together também em transmissões PyroWave de salas diretas, com autorização por espectador.

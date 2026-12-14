@@ -189,11 +189,17 @@ export default function App() {
   const [gamepadRows, setGamepadRows] = useState<GamepadWatcherSnapshot[]>([]);
   const gamepadEpoch = useRef(0);
   const [lastShareCodec, setLastShareCodec] = useState<"h264" | "pyrowave">("h264");
+  const refreshDriver = async (): Promise<boolean> => {
+    const epoch = gamepadEpoch.current;
+    const cap = await gamepadCapability();
+    if (epoch === gamepadEpoch.current) setGamepadCaps(cap);
+    return cap.supported;
+  };
   const refreshGamepadSnapshot = async (): Promise<void> => {
     const epoch = gamepadEpoch.current;
     if (!playTogetherEligible || !gamepadCaps.supported) return;
     try {
-      const rows = await gamepadSnapshot();
+      const [rows] = await Promise.all([gamepadSnapshot(), refreshDriver()]);
       if (gamepadEpoch.current === epoch) setGamepadRows(rows);
     } catch {
       if (gamepadEpoch.current === epoch) setGamepadRows([]);
@@ -208,7 +214,10 @@ export default function App() {
     if (!playTogetherEligible || !gamepadCaps.supported) return;
     const results = await gamepadGrantAll([snapshotId]);
     const failed = results.find((row) => row.snapshot_id === snapshotId && row.error);
-    if (failed) throw new Error("grant failed");
+    if (failed) {
+      await refreshDriver();
+      throw new Error(failed.error ?? "grant failed");
+    }
   };
   const revokeGamepad = async (snapshotId: string): Promise<void> => {
     if (!playTogetherEligible || !gamepadCaps.supported) return;
@@ -1233,12 +1242,7 @@ export default function App() {
       directRoom={p2pRole !== null}
       gamepad={playTogetherEligible ? {
         capability: gamepadCaps,
-        onCheckDriver: async () => {
-          const epoch = gamepadEpoch.current;
-          const cap = await gamepadCapability();
-          if (epoch === gamepadEpoch.current) setGamepadCaps(cap);
-          return cap.supported;
-        },
+        onCheckDriver: refreshDriver,
         pending: false,
         watchers: gamepadRows.map((row) => ({
           snapshotId: row.snapshot_id,

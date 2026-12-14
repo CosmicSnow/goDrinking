@@ -1290,6 +1290,16 @@ async fn on_watch_pyrowave(
             return;
         }
     };
+    let audio_rx = state
+        .inner
+        .lock()
+        .ok()
+        .and_then(|inner| inner.audio.as_ref().map(|a| a.subscribe()));
+    if let Some(rx) = audio_rx {
+        if publisher.attach_audio(rx).await.is_err() {
+            state.session_log("pyrowave: could not attach Opus; video only".into());
+        }
+    }
     #[cfg(feature = "gamepad-transport")]
     let gamepad = if let Some(owner) = crate::gamepad_control::gamepad_host_owner(state) {
         publisher
@@ -2276,7 +2286,7 @@ async fn on_viewer_pyrowave_offer(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     // The bridge builds and validates the guarded route from the bound
     // guard itself; no second route is ever minted here.
-    let viewer = match profile {
+    let mut viewer = match profile {
         Some(profile) => match crate::pyrowave::bridge::Viewer::prepare_profiled(
             guard, backend, profile, &sdp, event_tx,
         )
@@ -2290,16 +2300,22 @@ async fn on_viewer_pyrowave_offer(
             Err(_) => return,
         },
     };
+    let playback = if sdp.lines().any(|line| line.starts_with("m=audio ")) {
+        crate::audio::ViewerPlayback::start()
+    } else {
+        None
+    };
+    if let Some(output) = &playback {
+        viewer.set_audio_output(output.callback());
+    }
     #[cfg(feature = "gamepad-transport")]
-    let viewer = {
-        let mut viewer = viewer;
+    {
         if crate::gamepad_control::gamepad_viewer_opted_in(state)
             && viewer.attach_gamepad().is_err()
         {
             state.session_log("pyrowave: viewer gamepad unavailable".into());
         }
-        viewer
-    };
+    }
     let viewer = Arc::new(tokio::sync::Mutex::new(viewer));
     let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let title = watcher_nickname(state, from);
@@ -2329,10 +2345,14 @@ async fn on_viewer_pyrowave_offer(
                 return;
             }
         };
+        if let Some(output) = &playback {
+            output.set_gain(viewer_gain(&inner, from));
+        }
         let Some(session) = inner.viewers.get_mut(from) else {
             present.abort();
             return;
         };
+        session.playback = playback;
         session.direct_peer = Some(std::net::IpAddr::V4(host_ip));
         session.pyro = Some(crate::PyroWatchSlot {
             viewer: Some(Arc::clone(&viewer)),
@@ -2363,10 +2383,12 @@ async fn on_viewer_pyrowave_offer(
                 // Illegal codec (or malformed offer): fail closed. Abort the
                 // present pump, drop the slot, stop the viewer; the adopted
                 // fence stays for a lawful retry.
-                let taken =
-                    state.inner.lock().ok().and_then(|mut inner| {
-                        inner.viewers.get_mut(from).and_then(|s| s.pyro.take())
-                    });
+                let taken = state.inner.lock().ok().and_then(|mut inner| {
+                    inner.viewers.get_mut(from).and_then(|s| {
+                        s.playback = None;
+                        s.pyro.take()
+                    })
+                });
                 if let Some(pyro) = taken {
                     pyro.alive.store(false, std::sync::atomic::Ordering::SeqCst);
                     if let Some(task) = pyro.task {
@@ -2566,6 +2588,17 @@ fn spawn_pyro_present(
             }
         }
     })
+}
+
+fn viewer_gain(inner: &crate::Inner, member: &str) -> f32 {
+    if inner.player_mute_all {
+        return 0.0;
+    }
+    inner
+        .players
+        .get(member)
+        .map(|p| if p.state.muted { 0.0 } else { p.state.volume })
+        .unwrap_or(1.0)
 }
 
 /// Resolves a watched member id to a window title via the roster.
@@ -2998,16 +3031,7 @@ async fn on_viewer_envelope(
                 Err(_) => return,
             };
             if let Some(output) = playback.as_ref() {
-                let gain = if inner.player_mute_all {
-                    0.0
-                } else {
-                    inner
-                        .players
-                        .get(from)
-                        .map(|p| if p.state.muted { 0.0 } else { p.state.volume })
-                        .unwrap_or(1.0)
-                };
-                output.set_gain(gain);
+                output.set_gain(viewer_gain(&inner, from));
             }
             if let Some(session) = inner.viewers.get_mut(from) {
                 session.playback = playback;

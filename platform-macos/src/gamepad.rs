@@ -22,10 +22,9 @@ fn command() -> Command {
     cmd
 }
 
-/// Only on explicit host provisioning. Never launch the service ourselves.
-pub fn check_service() -> io::Result<()> {
+fn service(action: &str, timeout: &str) -> io::Result<()> {
     if command()
-        .args(["--timeout", "0.5", "service", "wait"])
+        .args(["--timeout", timeout, "service", action])
         .stdin(Stdio::null())
         .status()?
         .success()
@@ -34,6 +33,19 @@ pub fn check_service() -> io::Result<()> {
     } else {
         Err(io::ErrorKind::NotConnected.into())
     }
+}
+
+/// Readiness probe only. This must not start a stopped service.
+pub fn check_service() -> io::Result<()> {
+    service("wait", "0.5")
+}
+
+/// Called only for a specific authorized watch, outside the input worker's
+/// short action deadline. `service start` launches in the background and waits.
+pub fn ensure_service() -> io::Result<()> {
+    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = START.lock().map_err(|_| io::ErrorKind::Other)?;
+    check_service().or_else(|_| service("start", "5"))
 }
 
 // W3C standard layout, checked against OJD `virtual export-mapping`.

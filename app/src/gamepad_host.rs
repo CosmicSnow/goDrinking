@@ -551,7 +551,8 @@ impl DeviceBackend for MacBackend {
     type Slot<'a> = golive_platform_macos::gamepad::Slot;
     type Error = std::io::Error;
     fn create_runtime() -> Result<(), Self::Error> {
-        golive_platform_macos::gamepad::check_service()
+        // Provisioning negotiates the channels only. The grant starts OJD.
+        Ok(())
     }
     fn create_slot(_: &()) -> Result<Self::Slot<'_>, Self::Error> {
         golive_platform_macos::gamepad::Slot::open()

@@ -167,6 +167,8 @@ pub struct GamepadCapabilityDto {
     pub supported: bool,
     pub needs_ojd: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ojd_running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -361,6 +363,7 @@ impl AppState {
         let supported = cap.available && eligible;
         GamepadCapabilityDto {
             supported,
+            ojd_running: None,
             needs_ojd: cfg!(all(target_os = "macos", feature = "gamepad-ojd"))
                 && eligible
                 && !cap.available,
@@ -372,6 +375,66 @@ impl AppState {
                 }
             }),
         }
+    }
+
+    /// Explicit status pull, separate from the cheap synchronous command gate.
+    pub async fn gamepad_status(&self) -> GamepadCapabilityDto {
+        let dto = self.gamepad_capability_dto();
+        #[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+        if dto.supported {
+            let running = tokio::task::spawn_blocking(|| {
+                golive_platform_macos::gamepad::check_service().is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            return GamepadCapabilityDto {
+                ojd_running: Some(running),
+                ..dto
+            };
+        }
+        dto
+    }
+
+    /// Start the driver only for a live, explicitly selected player. A watch
+    /// can be replaced while macOS opens the app; recheck before granting.
+    async fn prepare_grant(
+        &self,
+        owner: &Arc<GamepadOwner>,
+        member: &str,
+        fence: Fence,
+    ) -> Result<(), &'static str> {
+        #[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+        {
+            #[cfg(feature = "gamepad-diagnostics")]
+            let native = !self
+                .inner
+                .lock()
+                .map_err(|_| "state unavailable")?
+                .mock_gamepad
+                .ptr_eq(&Arc::downgrade(owner));
+            #[cfg(not(feature = "gamepad-diagnostics"))]
+            let native = true;
+            if native {
+                if !matches!(owner.player_status(fence).await, Ok((true, false))) {
+                    return Err("gamepad grant refused");
+                }
+                tokio::task::spawn_blocking(golive_platform_macos::gamepad::ensure_service)
+                    .await
+                    .map_err(|_| "ojd unavailable")?
+                    .map_err(|_| "ojd unavailable")?;
+            }
+        }
+        let inner = self.inner.lock().map_err(|_| "state unavailable")?;
+        if !inner
+            .provisioned_gamepad
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, owner))
+            || publisher_fence(&inner, member) != Some(fence)
+            || !inner.owner.link_is_current(&fence)
+        {
+            return Err("stale fence; re-watch required");
+        }
+        Ok(())
     }
 
     /// Command-level gate for every Tauri host path.
@@ -521,6 +584,8 @@ impl AppState {
             Claim { owner, fence }
         };
         // Phase 2: native wait with no app locks held; media keeps flowing.
+        self.prepare_grant(&claim.owner, member, claim.fence)
+            .await?;
         let lease = claim
             .owner
             .grant(claim.fence)
@@ -752,6 +817,9 @@ impl AppState {
             }
             Claim { owner, fence }
         };
+        if let Err(error) = self.prepare_grant(&claim.owner, &member, claim.fence).await {
+            return fail(member, error);
+        }
         let lease = match claim.owner.grant(claim.fence).await {
             Ok(lease) => lease,
             Err(error) => return fail(member, &map_grant_error(error)),

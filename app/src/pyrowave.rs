@@ -670,6 +670,13 @@ pub mod bridge {
             self.inner.lock().await.attach_gamepad(fence).await
         }
 
+        pub async fn attach_audio(
+            &self,
+            rx: std::sync::mpsc::Receiver<golive_platform::EncodedAudioPacket>,
+        ) -> Result<(), StreamError> {
+            self.inner.lock().await.attach_audio(rx).await
+        }
+
         pub async fn offer(&self) -> Result<String, StreamError> {
             self.inner.lock().await.offer().await
         }
@@ -908,6 +915,10 @@ pub mod bridge {
 
         /// Answers a proto offer; illegal codecs are refused here (typed,
         /// before any media), never downgraded.
+        pub fn set_audio_output(&mut self, output: Arc<dyn Fn(&[f32]) + Send + Sync>) {
+            self.inner.set_audio_output(output);
+        }
+
         pub async fn answer(&self, offer_sdp: &str) -> Result<String, StreamError> {
             self.inner.answer(offer_sdp).await
         }

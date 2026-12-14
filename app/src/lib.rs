@@ -181,6 +181,19 @@ pub(crate) fn window_audio_id(source: &ShareSource) -> Option<&str> {
     }
 }
 
+fn share_audio_for(source: &ShareSource) -> Option<audio::ShareAudio> {
+    if let Some(id) = window_audio_id(source) {
+        return audio::ShareAudio::start_for_window(id).ok();
+    }
+    match source {
+        ShareSource::Combo { screen, .. } => share_audio_for(screen),
+        ShareSource::Display(_) => {
+            audio::ShareAudio::start(golive_platform::default_excluded_tokens()).ok()
+        }
+        _ => None,
+    }
+}
+
 impl ShareSource {
     fn parse(raw: &str) -> Result<Self, String> {
         if raw == "synthetic" {
@@ -2025,6 +2038,12 @@ impl AppState {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut cancel_guard = StartupCancelGuard::new(Arc::clone(&cancel));
         let staged = Self::resolve_pyrowave_capture(&request, profile, cancel).await?;
+        // OS taps belong to the local share gesture, never to a remote watch.
+        let audio = match &request {
+            PyroSourceRequest::Display(id) => share_audio_for(&ShareSource::Display(id.clone())),
+            PyroSourceRequest::Window(id) => share_audio_for(&ShareSource::Window(id.clone())),
+            _ => None,
+        };
         let start = {
             let inner = self
                 .inner
@@ -2064,6 +2083,7 @@ impl AppState {
                 profiled,
             });
             inner.staged_pyrowave = staged;
+            inner.audio = audio;
         }
         cancel_guard.disarm();
         // Milestone: source KIND only (never ids, dims, or pixels).
@@ -2095,7 +2115,7 @@ impl AppState {
     /// remote path closed first (no offer on a stageless actual source).
     #[cfg(feature = "pyrowave-experimental")]
     pub(crate) fn end_pyrowave_share_exhausted(&self) {
-        match self.inner.lock() {
+        let audio = match self.inner.lock() {
             Ok(mut inner) => {
                 if inner.pyrowave_share.take().is_none() {
                     return;
@@ -2114,9 +2134,11 @@ impl AppState {
                 if let Some(signal) = inner.signal.as_ref() {
                     let _ = signal.announce_share(false);
                 }
+                inner.audio.take()
             }
             Err(_) => return,
-        }
+        };
+        drop(audio);
         self.session_log("pyrowave share ended (capture exhausted)".to_string());
     }
 
@@ -2497,26 +2519,7 @@ impl AppState {
         let source = ShareSource::parse(source)?;
         let start_profile = initial_share_profile(profile)?;
         let live_profile = Arc::new(Mutex::new(start_profile));
-        let mut share_audio = match window_audio_id(&source) {
-            Some(id) => audio::ShareAudio::start_for_window(id).ok(),
-            None if matches!(source, ShareSource::Display(_)) => {
-                // Display share starts with the default audio exclusions
-                // (Discord + our own app/helper); the host can untoggle any
-                // of them via set_audio_exclusions.
-                audio::ShareAudio::start(golive_platform::default_excluded_tokens()).ok()
-            }
-            None if matches!(
-                &source,
-                ShareSource::Combo { screen, .. }
-                    if matches!(screen.as_ref(), ShareSource::Display(_))
-            ) =>
-            {
-                // Combo over a display: same default exclusions as a plain
-                // display share (the webcam has no system-audio tap).
-                audio::ShareAudio::start(golive_platform::default_excluded_tokens()).ok()
-            }
-            None => None,
-        };
+        let mut share_audio = share_audio_for(&source);
         let audio_rx = share_audio.as_ref().map(|session| session.subscribe());
         // Direct P2P rooms stage the resolved source WITHOUT any peer
         // connection: a guarded PC cannot exist before the first attributed
@@ -4622,10 +4625,10 @@ async fn gamepad_input(
 
 #[cfg(feature = "gamepad-transport")]
 #[tauri::command]
-fn gamepad_capability(
+async fn gamepad_capability(
     state: State<'_, Arc<AppState>>,
-) -> crate::gamepad_control::GamepadCapabilityDto {
-    state.gamepad_capability_dto()
+) -> Result<crate::gamepad_control::GamepadCapabilityDto, String> {
+    Ok(state.gamepad_status().await)
 }
 
 #[cfg(feature = "gamepad-transport")]
