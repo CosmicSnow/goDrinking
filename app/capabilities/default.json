@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "default",
-  "description": "Frontend may listen to backend events, and may open only this repository's GitHub release URLs.",
+  "description": "Backend events, project releases and the pinned OpenJoystickDriver installer.",
   "windows": ["main", "player-*"],
   "permissions": [
     "core:event:allow-listen",
@@ -10,6 +10,7 @@
     {
       "identifier": "opener:allow-open-url",
       "allow": [
+        { "url": "https://gitlab.com/api/v4/projects/xte%2Fopenjoystickdriver%2FOpenJoystickDriver/packages/generic/OpenJoystickDriver/0%2E8%2E0/OpenJoystickDriver-0%2E8%2E0-macOS%2Edmg" },
         { "url": "https://github.com/CosmicSnow/GoDrinking/releases" },
         { "url": "https://github.com/CosmicSnow/GoDrinking/releases/**" }
       ]

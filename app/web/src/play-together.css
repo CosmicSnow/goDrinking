@@ -1,4 +1,12 @@
 .play-together-trigger,.play-together-dialog button{font:inherit}
+.driver-guide{max-width:440px;min-width:0;padding:8px 12px;background:var(--bg3);border-radius:12px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.driver-guide[open]{position:fixed;inset:50% auto auto 50%;transform:translate(-50%,-50%);width:min(440px,92vw);max-height:85vh;overflow:auto;padding:20px;box-shadow:0 0 0 100vmax #000a;z-index:2}
+.driver-guide[open] summary::after{content:"Fechar";float:right;color:var(--accent)}
+.driver-guide summary{cursor:pointer;font-weight:650}
+.driver-guide p,.driver-guide ol{margin:10px 0;color:var(--txt)}
+.driver-guide ol{padding-left:20px}
+.driver-guide li+li{margin-top:6px}
+.driver-guide button{margin:4px 6px 0 0;white-space:normal}
 .play-together-trigger{border:1px solid var(--line);border-radius:9px;background:var(--bg3);color:inherit;padding:8px 12px;cursor:pointer}
 .play-together-trigger:disabled{opacity:.55;cursor:not-allowed}
 .play-together-hint{font-size:12px;color:var(--dim);margin:6px 0}

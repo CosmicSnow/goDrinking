@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import "./play-together.css";
+import type { GamepadCapability } from "./api";
+
+const OJD_DOWNLOAD = "https://gitlab.com/api/v4/projects/xte%2Fopenjoystickdriver%2FOpenJoystickDriver/packages/generic/OpenJoystickDriver/0%2E8%2E0/OpenJoystickDriver-0%2E8%2E0-macOS%2Edmg";
 
 export interface PlayTogetherWatcher {
   snapshotId: string;
@@ -9,7 +12,8 @@ export interface PlayTogetherWatcher {
 }
 
 export interface PlayTogetherProps {
-  capability: { supported: boolean; reason?: string | null };
+  capability: GamepadCapability;
+  onCheckDriver?: () => Promise<boolean>;
   pending: boolean;
   watchers: PlayTogetherWatcher[];
   onGrant: (watcherId: string) => Promise<void>;
@@ -43,6 +47,7 @@ export function PlayTogetherWatcherRows({
 
 export function PlayTogether({
   capability,
+  onCheckDriver,
   pending,
   watchers,
   onGrant,
@@ -126,6 +131,31 @@ export function PlayTogether({
     }
   };
 
+  if (capability.needs_ojd && onCheckDriver) {
+    return <details className="driver-guide">
+      <summary>Play Together · Configurar controle no Mac</summary>
+      <p>O OpenJoystickDriver faz o controle do seu amigo aparecer como um novo controle neste Mac. Só quem transmite precisa instalar. Para assistir ou só compartilhar vídeo, pule esta etapa.</p>
+      <ol>
+        <li>Baixe e abra o arquivo .dmg do projeto oficial.</li>
+        <li>Arraste o OpenJoystickDriver para Aplicativos e abra o app. Siga as instruções de permissão do macOS.</li>
+        <li>Verifique a instalação e abra Play Together antes de convidar o jogador.</li>
+      </ol>
+      <button type="button" className="btn primary" onClick={async () => {
+        try {
+          const { openUrl } = await import("@tauri-apps/plugin-opener");
+          await openUrl(OJD_DOWNLOAD);
+          setMessage("Confira os downloads do navegador.");
+        } catch { setMessage("Não foi possível abrir o navegador. Copie o endereço para baixar: " + OJD_DOWNLOAD); }
+      }}>Baixar OpenJoystickDriver 0.8.0</button>
+      <button type="button" className="btn ghost" onClick={async () => {
+        try {
+          if (!await onCheckDriver()) setMessage("Ainda não encontrei o app em Aplicativos. Confira se você o arrastou para lá.");
+        } catch { setMessage("Não consegui verificar a instalação. Tente de novo."); }
+      }}>Verificar instalação</button>
+      <p role="status">{message}</p>
+    </details>;
+  }
+
   return (
     <>
       <button ref={trigger} type="button" className="play-together-trigger" disabled={blocked || busyAll} aria-haspopup="dialog" aria-expanded={open} onClick={() => void openPanel()}>
@@ -137,7 +167,7 @@ export function PlayTogether({
         <div className="play-together-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
           <section ref={dialog} className="play-together-dialog" role="dialog" aria-modal="true" aria-labelledby="play-together-title" aria-describedby="play-together-help">
             <header><div><h2 id="play-together-title">Play Together</h2><p id="play-together-help">Escolha quem pode usar o recurso. Novos espectadores não recebem acesso automaticamente.</p></div><button type="button" className="play-together-close" aria-label="Fechar" onClick={close}>×</button></header>
-            <p>Ative antes de os jogadores entrarem na transmissão H.264. Quem já assistia precisa voltar a assistir. Peça que cliquem em “Enviar controle” antes de autorizar.</p>
+            <p>Ative antes de os jogadores entrarem na transmissão. Quem já assistia precisa voltar a assistir. Peça que cliquem em “Enviar controle” antes de autorizar.</p>
             <button type="button" disabled={busyAll || busyIds.size > 0} onClick={() => void openPanel()}>Atualizar espectadores</button>
             <PlayTogetherWatcherRows watchers={watchers} busyIds={busyIds} busyAll={busyAll || pending} onToggle={(id, grant) => void runOne(id, grant)} />
             <footer><p role="status" aria-live="polite">{message}</p><button type="button" disabled={blocked || busyAll || busyIds.size > 0 || !eligible.length} onClick={() => void grantSnapshot()}>{busyAll ? "Autorizando…" : "Autorizar todos"}</button></footer>

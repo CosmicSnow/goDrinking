@@ -159,7 +159,7 @@ export interface GamepadGrantResult {
   slot: number | null;
   error: string | null;
 }
-export interface GamepadCapability { supported: boolean; reason?: string | null }
+export interface GamepadCapability { supported: boolean; needs_ojd?: boolean; reason?: string | null }
 export const gamepadCapability = (): Promise<GamepadCapability> => invoke("gamepad_capability");
 export const gamepadSnapshot = (): Promise<GamepadWatcherSnapshot[]> => invoke("gamepad_snapshot");
 export const gamepadProvision = (): Promise<void> => invoke("gamepad_provision");

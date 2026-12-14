@@ -4,5 +4,5 @@ export function canManagePlayTogetherAccess(input: {
   sharing: boolean;
   codec: "h264" | "pyrowave";
 }): boolean {
-  return !input.mock && input.direct && input.sharing && input.codec === "h264";
+  return !input.mock && input.direct && input.sharing;
 }

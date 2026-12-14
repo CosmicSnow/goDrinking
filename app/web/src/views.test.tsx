@@ -8,6 +8,7 @@ import {
   QUALITY_DISABLED_REASON,
   QUALITY_PRESETS,
   QualityPanel,
+  PyrowavePresets,
   RoomScreen,
   SELFVIEW_STORAGE_KEY,
   WINDOW_HINT,
@@ -50,6 +51,15 @@ import {
 } from "./views";
 
 describe("PyroWave source selection", () => {
+  it("shows only advertised profiles with the video budget for each rate", () => {
+    const profiles = [{ width: 640, height: 360, fps: 15 }, { width: 960, height: 540, fps: 30 }];
+    const html = renderToStaticMarkup(createElement(PyrowavePresets, { profiles, selected: profiles[1], onSelect: () => {} }));
+    expect(html).toContain("Até 11,8 Mbps");
+    expect(html).toContain("Até 35,4 Mbps");
+    expect(html).toContain('aria-pressed="true"><strong>Jogos');
+    expect(html).not.toContain("Equilibrado");
+    expect(html).not.toContain("60 fps");
+  });
   it("chooses only an advertised exact profile and prefers 640×360 at 30 fps", () => {
     const profiles = [
       { width: 960, height: 540, fps: 15 },

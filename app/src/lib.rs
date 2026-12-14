@@ -906,6 +906,8 @@ struct Inner {
     /// and room like the diagnostic owner, but never mixed with it.
     #[cfg(feature = "gamepad-transport")]
     provisioned_gamepad: Option<Arc<gamepad_owner::GamepadOwner>>,
+    #[cfg(feature = "gamepad-diagnostics")]
+    mock_gamepad: std::sync::Weak<gamepad_owner::GamepadOwner>,
     /// Per-host viewer input sequence numbers for the production seam.
     /// Separate from the diagnostic counter so the lanes never share
     /// sequence space. Removed on unwatch, cleared on leave.
@@ -1172,6 +1174,8 @@ impl AppState {
                 gamepad_viewer_seq: HashMap::new(),
                 #[cfg(feature = "gamepad-transport")]
                 provisioned_gamepad: None,
+                #[cfg(feature = "gamepad-diagnostics")]
+                mock_gamepad: std::sync::Weak::new(),
                 #[cfg(feature = "gamepad-transport")]
                 gamepad_control_seq: HashMap::new(),
                 #[cfg(feature = "gamepad-transport")]
@@ -2095,6 +2099,12 @@ impl AppState {
             Ok(mut inner) => {
                 if inner.pyrowave_share.take().is_none() {
                     return;
+                }
+                #[cfg(feature = "gamepad-transport")]
+                if let Some(owner) = inner.provisioned_gamepad.take() {
+                    tokio::spawn(async move {
+                        let _ = owner.stop().await;
+                    });
                 }
                 if inner.owner.snapshot().share.id.is_some() {
                     if let Ok(stop) = inner.owner.begin_share_stop() {

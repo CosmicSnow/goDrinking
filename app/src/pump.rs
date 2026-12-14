@@ -1290,6 +1290,16 @@ async fn on_watch_pyrowave(
             return;
         }
     };
+    #[cfg(feature = "gamepad-transport")]
+    let gamepad = if let Some(owner) = crate::gamepad_control::gamepad_host_owner(state) {
+        publisher
+            .attach_gamepad(fence)
+            .await
+            .ok()
+            .map(|channels| (owner, channels))
+    } else {
+        None
+    };
     let offer = match publisher.offer().await {
         Ok(offer) => offer,
         Err(_) => {
@@ -1301,6 +1311,12 @@ async fn on_watch_pyrowave(
             return;
         }
     };
+    #[cfg(feature = "gamepad-transport")]
+    if let Some((owner, channels)) = gamepad {
+        if owner.register(channels).await.is_err() {
+            state.session_log("pyrowave: gamepad unavailable; video only".into());
+        }
+    }
     {
         let mut inner = match state.inner.lock() {
             // Lock poisoned: refuse without touching the runtime. Dropping
@@ -1554,6 +1570,10 @@ async fn on_pyro_share_error(
             let _ = state.stop_share_locked(operation).await;
         }
         Action::CloseLink(mut session) => {
+            #[cfg(feature = "gamepad-transport")]
+            if let Some(owner) = crate::gamepad_control::gamepad_host_owner(state) {
+                let _ = owner.remove(session.owner_fence).await;
+            }
             state.session_log("pyrowave link error; closing link".to_string());
             // The session was detached above while operations was held, so
             // these owned handles cannot belong to a replacement: no rewatch
@@ -1620,6 +1640,10 @@ async fn on_unwatch(state: &Arc<AppState>, watcher: &str) {
     };
     #[cfg(feature = "gamepad-transport")]
     let mut gamepad_fence: Option<Fence> = None;
+    #[cfg(all(feature = "gamepad-transport", feature = "pyrowave-experimental"))]
+    if let Some(pyro) = &pyro_session {
+        gamepad_fence = Some(pyro.owner_fence);
+    }
     if let Some(mut session) = session {
         #[cfg(feature = "gamepad-transport")]
         {
@@ -2252,19 +2276,29 @@ async fn on_viewer_pyrowave_offer(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     // The bridge builds and validates the guarded route from the bound
     // guard itself; no second route is ever minted here.
-    let (viewer, early_answer) = match profile {
-        Some(profile) => match crate::pyrowave::bridge::Viewer::start_profiled(
+    let viewer = match profile {
+        Some(profile) => match crate::pyrowave::bridge::Viewer::prepare_profiled(
             guard, backend, profile, &sdp, event_tx,
         )
         .await
         {
-            Ok((viewer, answer)) => (viewer, Some(answer)),
+            Ok(viewer) => viewer,
             Err(_) => return,
         },
         None => match crate::pyrowave::bridge::Viewer::start(guard, backend, event_tx).await {
-            Ok(viewer) => (viewer, None),
+            Ok(viewer) => viewer,
             Err(_) => return,
         },
+    };
+    #[cfg(feature = "gamepad-transport")]
+    let viewer = {
+        let mut viewer = viewer;
+        if crate::gamepad_control::gamepad_viewer_opted_in(state)
+            && viewer.attach_gamepad().is_err()
+        {
+            state.session_log("pyrowave: viewer gamepad unavailable".into());
+        }
+        viewer
     };
     let viewer = Arc::new(tokio::sync::Mutex::new(viewer));
     let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2321,9 +2355,7 @@ async fn on_viewer_pyrowave_offer(
             to,
         ));
     }
-    let answer = if let Some(answer) = early_answer {
-        answer
-    } else {
+    let answer = {
         let answer = viewer.lock().await.answer(&sdp).await;
         match answer {
             Ok(answer) => answer,

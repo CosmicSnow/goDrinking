@@ -816,7 +816,7 @@ fn ensure_gamepad_attachable(
     }
     if !matches!(route, IceRoutePolicy::GuardedUdp4 { .. }) {
         return Err(MediaError::Transport(
-            "gamepad channels require the guarded H.264 route".into(),
+            "gamepad channels require a guarded route".into(),
         ));
     }
     if negotiation_started {
@@ -3812,7 +3812,7 @@ pub struct NativeViewer {
     stopped: Arc<AtomicBool>,
     route: IceRoutePolicy,
     guarded: Option<GuardedNet>,
-    gamepad_channels: Option<ViewerChannels>,
+    gamepad_channels: Option<Arc<ViewerChannels>>,
     gamepad_attach_started: bool,
     negotiation_started: AtomicBool,
 }
@@ -3829,12 +3829,12 @@ impl NativeViewer {
             None,
         )?;
         self.gamepad_attach_started = true;
-        self.gamepad_channels = Some(ViewerChannels::attach(&self.pc));
+        self.gamepad_channels = Some(Arc::new(ViewerChannels::attach(&self.pc)));
         Ok(())
     }
 
-    pub fn gamepad_channels(&self) -> Option<&ViewerChannels> {
-        self.gamepad_channels.as_ref()
+    pub fn gamepad_channels(&self) -> Option<Arc<ViewerChannels>> {
+        self.gamepad_channels.clone()
     }
 
     /// Returns a redacted summary of the currently selected ICE pair, or

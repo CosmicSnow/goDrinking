@@ -364,10 +364,33 @@ export const QUALITY_PRESETS: Record<
   Exclude<QualitySel, "custom">,
   DesiredProfile & { label: string }
 > = {
-  low: { w: 854, h: 480, bitrate_kbps: 800, fps: 15, label: "LOW · 800 kbps · 15 fps" },
-  medium: { w: 1280, h: 720, bitrate_kbps: 2000, fps: 30, label: "MEDIUM · 2000 kbps · 30 fps" },
-  high: { w: 1920, h: 1080, bitrate_kbps: 10000, fps: 60, label: "HIGH · 10000 kbps · 60 fps" },
+  low: { w: 854, h: 480, bitrate_kbps: 800, fps: 15, label: "800 kbps · 15 fps" },
+  medium: { w: 1280, h: 720, bitrate_kbps: 2000, fps: 30, label: "2 Mbps · 30 fps" },
+  high: { w: 1920, h: 1080, bitrate_kbps: 10000, fps: 60, label: "10 Mbps · 60 fps" },
 };
+
+const SHARE_PRESETS = [
+  { name: "Econômico", resolution: "480p", quality: "low", ...QUALITY_PRESETS.low },
+  { name: "Equilibrado", resolution: "720p", quality: "medium", ...QUALITY_PRESETS.medium },
+  { name: "Jogos", resolution: "720p", quality: "custom", fps: 60, bitrate_kbps: 5000 },
+  { name: "Jogos Full HD", resolution: "1080p", quality: "high", ...QUALITY_PRESETS.high },
+] as const;
+
+export function PyrowavePresets({ profiles, selected, onSelect }: {
+  profiles: PyrowaveProfile[]; selected: PyrowaveProfile; onSelect: (p: PyrowaveProfile) => void;
+}) {
+  return <div className="share-presets" role="group" aria-label="Perfis PyroWave">
+    {profiles.map((p) => {
+      const budget = p.width === 640 ? 96 : 144;
+      const mbps = (budget * 1024 * 8 * p.fps / 1e6).toFixed(1).replace(".", ",");
+      const name = p.width === 640 ? (p.fps === 15 ? "Econômico" : "Equilibrado") : (p.fps === 15 ? "Detalhes" : "Jogos");
+      return <button type="button" key={`${p.width}-${p.fps}`}
+        aria-pressed={selected.width === p.width && selected.fps === p.fps} onClick={() => onSelect(p)}>
+        <strong>{name}</strong><span>{p.height}p · {p.fps} fps</span><small>Até {mbps} Mbps</small>
+      </button>;
+    })}
+  </div>;
+}
 
 /** Formata o efetivo autoritativo (perfil + geração do fence). */
 export function formatEffective(effective: EffectiveQuality): string {
@@ -588,6 +611,23 @@ export function QualityPanel(props: QualityPanelProps) {
         <p className="empty" role="status">{QUALITY_DISABLED_REASON}</p>
       ) : null}
       <fieldset disabled={fieldDisabled} aria-label="Perfil de qualidade">
+        {staging && <div className="share-presets" role="group" aria-label="Perfis H.264">
+          {SHARE_PRESETS.map((p) => <button type="button" key={p.name}
+            aria-pressed={valid && resolution === p.resolution && resolved.profile.fps === p.fps && resolved.profile.bitrate_kbps === p.bitrate_kbps}
+            onClick={() => {
+              onResolution(p.resolution);
+              onQuality(p.quality);
+              if (p.quality === "custom") {
+                onCustomBitrate(String(p.bitrate_kbps));
+                onCustomFps(String(p.fps));
+              }
+            }}>
+            <strong>{p.name}</strong><span>{p.resolution} · {p.fps} fps</span>
+            <small>{formatBps(p.bitrate_kbps * 1000)}</small>
+          </button>)}
+        </div>}
+        <details className="share-advanced" open={!staging || undefined}>
+          <summary>Ajustes avançados</summary>
         <div className="row">
           <div className="field">
             <label htmlFor={fid("resolution")}>Resolução</label>
@@ -601,11 +641,11 @@ export function QualityPanel(props: QualityPanelProps) {
               <option value="1080p">1080p · 1920×1080</option>
               <option value="5120x1440">5120×1440</option>
               <option value="1:1">1:1 · nativo da fonte</option>
-              <option value="custom">Custom…</option>
+              <option value="custom">Personalizada</option>
             </select>
           </div>
           <div className="field">
-            <label htmlFor={fid("quality")}>Qualidade</label>
+            <label htmlFor={fid("quality")}>Bitrate e fluidez</label>
             <select
               id={fid("quality")}
               value={quality}
@@ -614,7 +654,7 @@ export function QualityPanel(props: QualityPanelProps) {
               <option value="low">{QUALITY_PRESETS.low.label}</option>
               <option value="medium">{QUALITY_PRESETS.medium.label}</option>
               <option value="high">{QUALITY_PRESETS.high.label}</option>
-              <option value="custom">CUSTOM…</option>
+              <option value="custom">Personalizar</option>
             </select>
           </div>
         </div>
@@ -670,14 +710,15 @@ export function QualityPanel(props: QualityPanelProps) {
             </div>
           </div>
         ) : null}
+        </details>
       </fieldset>
       {valid ? (
         <p className="hint" data-testid="desired-profile">
           Desejado: {resolved.profile.w}×{resolved.profile.h} @{" "}
           {resolved.profile.bitrate_kbps} kbps · {resolved.profile.fps} fps
-          {srcDims ? ` (fonte ${srcDims.w}×${srcDims.h})` : " (fonte desconhecida: sem teto de upscale)"}
+          {srcDims ? ` (fonte ${srcDims.w}×${srcDims.h})` : ""}
         </p>
-      ) : null}
+      ) : <p role="alert" className="error">{resolved.errors.join(" ")}</p>}
       {staging ? (
         <p className="hint">Este perfil entra junto com Compartilhar.</p>
       ) : (
@@ -702,14 +743,14 @@ export function QualityPanel(props: QualityPanelProps) {
       {applyError ? (
         <p className="error" role="alert">{applyError}</p>
       ) : null}
-      <p className="hint" data-testid="effective-profile">
+      {!staging && <><p className="hint" data-testid="effective-profile">
         {effective
           ? `Efetivo no backend: ${formatEffective(effective)}`
           : "Efetivo no backend: ainda sem leitura — toque Atualizar."}
       </p>
       <p className="hint" data-testid="encode-backend">
         {formatBackend(backend, backendNote)}
-      </p>
+      </p></>}
     </div>
   );
 }
@@ -1316,8 +1357,10 @@ export interface RoomProps {
   /** Capacidades desta build (desabilita com motivo). */
   caps: CapabilitySet | null;
   videoCaps?: VideoCodecCapabilities | null;
+  activeCodec?: "h264" | "pyrowave";
   gamepad?: {
-    capability: { supported: boolean; reason?: string | null };
+    capability: import("./api").GamepadCapability;
+    onCheckDriver?: () => Promise<boolean>;
     pending: boolean;
     watchers: PlayTogetherWatcher[];
     onOpen: () => Promise<void>;
@@ -1539,7 +1582,11 @@ export function RoomScreen(props: RoomProps) {
   const [shareTab, setShareTab] = useState<"screens" | "apps" | "cameras">("screens");
   // Webcam PiP sobre a tela: id da câmera ("" = só a tela). Limpo ao fechar.
   const [comboCam, setComboCam] = useState("");
-  const [pyrowaveSelected, setPyrowaveSelected] = useState(false);
+  const [preferPyrowave, setPyrowaveSelected] = useState(false);
+  const pyroReason = mock ? "Indisponível no modo navegador." : !directRoom ? "Entre em uma sala direta." :
+    !videoCaps?.pyrowave ? "Requer a versão com PyroWave nos dois computadores." :
+    comboCam || !isPyrowaveSource(source) ? "Escolha uma tela ou janela sem webcam." : null;
+  const pyrowaveSelected = preferPyrowave && !pyroReason;
   const [pyroWidth, setPyroWidth] = useState<number | undefined>();
   const [pyroFps, setPyroFps] = useState<number | undefined>();
   const pyroProfiles = videoCaps?.pyrowave_profiles;
@@ -2403,43 +2450,28 @@ export function RoomScreen(props: RoomProps) {
               ))
             )}
           </div>
-          <p className="modal-note">
-            A enumeração vem do backend (<code>list_sources</code>); sem
-            permissão, a listagem erra honesto acima — nunca volta vazia
-            silenciosa.
-          </p>
-          <QualityPanel {...quality} staging idPrefix="share-" />
           <fieldset className="codec-choice" aria-describedby="codec-help">
             <legend>Codec de vídeo</legend>
+            <div className="codec-grid">
             <label className="codec-option">
               <input type="radio" name="share-codec" checked={!pyrowaveSelected} onChange={() => setPyrowaveSelected(false)} />
-              <span><strong>H.264</strong><small>Compatível com o compartilhamento normal e os controles de qualidade.</small></span>
+              <span><strong>H.264 <em>Padrão</em></strong><small>Para internet e grupos. Usa menos banda e permite ajustar a qualidade ao vivo.</small></span>
             </label>
-            <label className={`codec-option${!mock && directRoom && videoCaps?.pyrowave === true && isPyrowaveSource(source) ? "" : " unavailable"}`}>
-              <input type="radio" name="share-codec" checked={pyrowaveSelected} disabled={mock || !directRoom || videoCaps?.pyrowave !== true || !isPyrowaveSource(source)} onChange={() => setPyrowaveSelected(true)} />
-              <span><strong>PyroWave <em>experimental</em></strong><small>{mock ? "Indisponível no modo navegador." : !directRoom ? "Disponível apenas em sala direta." : videoCaps?.pyrowave !== true ? "Esta build não informa suporte nativo a PyroWave." : !isPyrowaveSource(source) ? "Escolha uma tela, janela ou padrão de teste; webcam, arquivo e combinações não são aceitos." : source === "synthetic" ? "Padrão de teste, sem captura." : "Usa a tela ou janela selecionada."} {!pyroV2Available && videoCaps?.pyrowave === true ? "Perfil fixo 640×360, 30 fps alvo (não medido)." : ""} Sem áudio.</small></span>
+            <label className={`codec-option${pyroReason ? " unavailable" : ""}`}>
+              <input type="radio" name="share-codec" checked={pyrowaveSelected} disabled={!!pyroReason} onChange={() => setPyrowaveSelected(true)} />
+              <span><strong>PyroWave <em>Experimental</em></strong><small>{pyroReason ?? "Prioriza baixa latência em redes rápidas. Um espectador, sem áudio."}</small></span>
             </label>
-            {pyrowaveSelected && videoCaps?.pyrowave === true && pyroV2Available && isPyrowaveSource(source) ? (
-              <div className="pyro-profile">
-                <label>Resolução
-                  <select aria-label="Resolução PyroWave" value={`${selectedPyroProfile?.width}x${selectedPyroProfile?.height}`} onChange={(e) => {
-                    const [w, h] = e.target.value.split("x").map(Number);
-                    const next = pyroProfiles?.find((p) => p.width === w && p.height === h);
-                    setPyroWidth(w); setPyroFps(next?.fps);
-                  }}>
-                    {[...new Map(pyroProfiles!.map((p) => [`${p.width}x${p.height}`, p])).keys()].map((v) => <option key={v} value={v}>{v}</option>)}
-                  </select>
-                </label>
-                <label>Taxa de quadros
-                  <select aria-label="FPS PyroWave" value={selectedPyroProfile?.fps} onChange={(e) => setPyroFps(Number(e.target.value))}>
-                    {[...new Set(pyroProfiles!.filter((p) => p.width === selectedPyroProfile?.width && p.height === selectedPyroProfile?.height).map((p) => p.fps))].map((fps) => <option key={fps} value={fps}>{fps} fps</option>)}
-                  </select>
-                </label>
-                <p className="modal-note">Perfil definido antes de iniciar; não pode ser alterado durante a transmissão.</p>
-              </div>
-            ) : null}
-            <p id="codec-help" className="modal-note">A disponibilidade depende da capacidade informada pelo app nativo para esta sala e build.</p>
+            </div>
+            <p id="codec-help" className="modal-note">{pyrowaveSelected
+              ? "Os dois computadores precisam de PyroWave. Para mudar de perfil, reinicie a transmissão."
+              : "Escolha um perfil de acordo com a velocidade de envio da sua conexão."}</p>
           </fieldset>
+          {pyrowaveSelected ? (selectedPyroProfile && pyroProfiles ? <>
+            <PyrowavePresets profiles={pyroProfiles} selected={selectedPyroProfile}
+              onSelect={(p) => { setPyroWidth(p.width); setPyroFps(p.fps); }} />
+            <p className="modal-note">Limites de vídeo sem o tráfego adicional da rede. Para jogos, prefira 30 fps.</p>
+          </> : <p className="modal-note">Perfil fixo: 640×360 · 30 fps</p>) :
+            <QualityPanel {...quality} staging idPrefix="share-" />}
           <div className="modal-foot">
             <button type="button" className="btn ghost" onClick={closeShare}>
               Cancelar
@@ -2470,7 +2502,7 @@ export function RoomScreen(props: RoomProps) {
                   }
                 });
               }}
-              disabled={busy || previewPending}
+              disabled={busy || previewPending || (!pyrowaveSelected && "errors" in resolveDesired(quality))}
               title={
                 previewPending
                   ? "Aguardando o preview liberar a câmera…"
@@ -2492,10 +2524,9 @@ export function RoomScreen(props: RoomProps) {
               ✕
             </button>
           </div>
-          <p className="modal-note top">
-            Padrão automático: resolução máxima da fonte com bitrate saudável.
-          </p>
-          <QualityPanel {...quality} />
+          {sharing && props.activeCodec === "pyrowave" ?
+            <p className="modal-note top">PyroWave está ativo. Pare de compartilhar e inicie uma nova transmissão para alterar o perfil.</p>
+            : <QualityPanel {...quality} />}
           <div className="modal-foot">
             <button type="button" className="btn ghost" onClick={() => setTxOpen(false)}>
               Fechar

@@ -30,6 +30,13 @@ const FRAME_GOAL: u64 = 3;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires OpenJoystickDriver 0.8 running and macOS permissions"]
 async fn macos_remote_neutral_pad_appears_and_disappears() {
+    verify_neutral_pad(false).await;
+    #[cfg(feature = "pyrowave-experimental")]
+    verify_neutral_pad(true).await;
+}
+
+#[cfg(all(target_os = "macos", feature = "gamepad-ojd"))]
+async fn verify_neutral_pad(pyro: bool) {
     fn count() -> usize {
         let output = std::process::Command::new("/usr/bin/hidutil")
             .args([
@@ -50,10 +57,21 @@ async fn macos_remote_neutral_pad_appears_and_disappears() {
     let room = setup_room().await;
     let host = &room.sharer_id_on_watcher;
     let member = &room.watcher_id_on_sharer;
-    room.sharer
-        .start_share(None, "synthetic", None)
-        .await
-        .unwrap();
+    if pyro {
+        #[cfg(feature = "pyrowave-experimental")]
+        room.sharer
+            .start_pyrowave_share_profile(
+                "synthetic",
+                golive_core::pyrowave_profile::PyrowaveProfile::new(960, 540, 30).unwrap(),
+            )
+            .await
+            .unwrap();
+    } else {
+        room.sharer
+            .start_share(None, "synthetic", None)
+            .await
+            .unwrap();
+    }
     wait_share_live(&room.sharer).await;
     let initial = count();
     room.sharer
@@ -64,7 +82,14 @@ async fn macos_remote_neutral_pad_appears_and_disappears() {
     room.watcher.watch(host).await.unwrap();
     wait_decoded_frames(&room.watcher, FRAME_GOAL).await;
     assert_eq!(count(), initial, "no device before consent");
-    room.sharer.gamepad_grant_player(member).await.unwrap();
+    let rows = room.sharer.gamepad_snapshot().await.unwrap();
+    assert_eq!(rows[0].member, *member);
+    let result = room
+        .sharer
+        .gamepad_grant_all(vec![rows[0].snapshot_id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(result[0].error, None);
     let key = room.watcher.gamepad_wait_grant(host).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -78,7 +103,10 @@ async fn macos_remote_neutral_pad_appears_and_disappears() {
         }
         assert!(Instant::now() < deadline, "no new HID gamepad detected");
     }
-    room.sharer.gamepad_revoke_player(member).await.unwrap();
+    room.sharer
+        .gamepad_revoke_bound(&rows[0].snapshot_id)
+        .await
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while count() != initial {
         assert!(
@@ -503,7 +531,14 @@ async fn gamepad_command_gate_reports_unsupported() {
 async fn gamepad_capability_refuses_without_native_backend() {
     let state = Arc::new(AppState::new());
     let cap = state.gamepad_capability();
-    assert!(!cap.available, "no native backend on this host");
+    if cap.available {
+        assert!(!state.gamepad_capability_dto().supported);
+        assert!(
+            state.gamepad_provision().await.is_err(),
+            "still requires a live share"
+        );
+        return;
+    }
     assert!(!cap.reason.is_empty(), "reason is user-safe and static");
     let err = state
         .gamepad_provision()
@@ -531,6 +566,48 @@ async fn gamepad_capability_refuses_without_native_backend() {
 
 fn mock_applied(log: &[Action], buttons: u32) -> usize {
     applied_buttons(log, buttons)
+}
+
+#[cfg(feature = "pyrowave-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pyrowave_gamepad_requires_grant_and_rejects_revoked_input() {
+    let room = setup_room().await;
+    let host = &room.sharer_id_on_watcher;
+    room.sharer.start_pyrowave_share("synthetic").await.unwrap();
+    let log = room.sharer.gamepad_provision_mock_sink().await.unwrap();
+    room.watcher.gamepad_viewer_arm().await.unwrap();
+    room.watcher.watch(host).await.unwrap();
+    wait_decoded_frames(&room.watcher, FRAME_GOAL).await;
+    let input = ControllerState {
+        buttons: 1,
+        ..ControllerState::neutral()
+    };
+    assert!(room
+        .watcher
+        .gamepad_player_input(host, input)
+        .await
+        .is_err());
+    let row = room.sharer.gamepad_snapshot().await.unwrap().remove(0);
+    room.sharer.gamepad_grant_player(&row.member).await.unwrap();
+    let key = room.watcher.gamepad_wait_grant(host).await.unwrap();
+    room.watcher
+        .gamepad_input_bound(host, input, Some(&key))
+        .await
+        .unwrap();
+    wait_mock_applies(&log, 1, 1, "PyroWave gamepad").await;
+    room.sharer
+        .gamepad_revoke_bound(&row.snapshot_id)
+        .await
+        .unwrap();
+    wait_player_input_refused(&room.watcher, host, input, "PyroWave revoke").await;
+    assert!(room
+        .watcher
+        .gamepad_input_bound(host, input, Some(&key))
+        .await
+        .is_err());
+    room.watcher.leave().await.unwrap();
+    room.sharer.leave().await.unwrap();
+    room.creator.leave().await.unwrap();
 }
 
 async fn wait_mock_applies(

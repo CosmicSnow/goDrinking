@@ -165,6 +165,7 @@ pub struct GamepadCapability {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GamepadCapabilityDto {
     pub supported: bool,
+    pub needs_ojd: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -300,21 +301,32 @@ async fn build_native_sink() -> Result<crate::gamepad_host::NativeSink, &'static
     }
 }
 
-/// Shared preconditions for (re)provisioning: guarded direct room, live
-/// H264 share (never PyroWave), no owner of either lane staged. Short lock,
-/// no awaits.
+/// Both codecs use the same per-watch authorization fence.
+fn publisher_fences(inner: &crate::Inner) -> impl Iterator<Item = (&String, Fence)> {
+    let publishers = inner.publishers.iter().map(|(id, s)| (id, s.owner_fence));
+    #[cfg(feature = "pyrowave-experimental")]
+    let publishers = publishers.chain(
+        inner
+            .pyrowave_publishers
+            .iter()
+            .map(|(id, s)| (id, s.owner_fence)),
+    );
+    publishers
+}
+
+fn publisher_fence(inner: &crate::Inner, member: &str) -> Option<Fence> {
+    publisher_fences(inner).find_map(|(id, fence)| (id == member).then_some(fence))
+}
+
 fn provision_preconditions(inner: &crate::Inner) -> Result<(), String> {
     if !matches!(inner.room_mode, crate::RoomMode::Direct { .. }) {
         return Err("gamepad requires a guarded direct room".to_string());
     }
-    if inner.owner.snapshot().share.state != golive_core::state::ShareState::Live
-        || inner.share_source.is_none()
-    {
-        return Err("gamepad requires a live share".to_string());
-    }
+    let sharing = inner.share_source.is_some();
     #[cfg(feature = "pyrowave-experimental")]
-    if inner.pyrowave_share.is_some() {
-        return Err("gamepad unavailable for pyro shares".to_string());
+    let sharing = sharing || inner.pyrowave_share.is_some();
+    if inner.owner.snapshot().share.state != golive_core::state::ShareState::Live || !sharing {
+        return Err("gamepad requires a live share".to_string());
     }
     if inner.provisioned_gamepad.is_some() {
         return Err("gamepad already provisioned".to_string());
@@ -336,11 +348,22 @@ impl AppState {
     pub fn gamepad_capability_dto(&self) -> GamepadCapabilityDto {
         let cap = probe_capability();
         let eligible = self.inner.lock().is_ok_and(|inner| {
+            #[cfg(feature = "gamepad-diagnostics")]
+            if inner
+                .provisioned_gamepad
+                .as_ref()
+                .is_some_and(|owner| inner.mock_gamepad.ptr_eq(&Arc::downgrade(owner)))
+            {
+                return false;
+            }
             inner.provisioned_gamepad.is_some() || provision_preconditions(&inner).is_ok()
         });
         let supported = cap.available && eligible;
         GamepadCapabilityDto {
             supported,
+            needs_ojd: cfg!(all(target_os = "macos", feature = "gamepad-ojd"))
+                && eligible
+                && !cap.available,
             reason: (!supported).then(|| {
                 if !eligible {
                     "gamepad unavailable".to_owned()
@@ -462,7 +485,9 @@ impl AppState {
                 let _ = owner.stop().await;
                 return Err("share ended; retry provision".to_string());
             }
-            inner.provisioned_gamepad = Some(Arc::new(owner));
+            let owner = Arc::new(owner);
+            inner.mock_gamepad = Arc::downgrade(&owner);
+            inner.provisioned_gamepad = Some(owner);
         }
         self.session_log("gamepad provisioned (mock sink)".to_string());
         Ok(log_view)
@@ -488,11 +513,8 @@ impl AppState {
                 .provisioned_gamepad
                 .clone()
                 .ok_or_else(|| "gamepad not provisioned".to_string())?;
-            let session = inner
-                .publishers
-                .get(member)
-                .ok_or_else(|| "unknown watcher".to_string())?;
-            let fence = session.owner_fence;
+            let fence =
+                publisher_fence(&inner, member).ok_or_else(|| "unknown watcher".to_string())?;
             if !inner.owner.link_is_current(&fence) {
                 return Err("stale fence; re-watch required".to_string());
             }
@@ -511,7 +533,7 @@ impl AppState {
                 .inner
                 .lock()
                 .map_err(|_| "state lock poisoned".to_string())?;
-            let current = inner.publishers.get(member).map(|s| s.owner_fence);
+            let current = publisher_fence(&inner, member);
             if current != Some(claim.fence) || !inner.owner.link_is_current(&claim.fence) {
                 drop(inner);
                 let _ = claim.owner.revoke(claim.fence).await;
@@ -538,11 +560,8 @@ impl AppState {
                 .provisioned_gamepad
                 .clone()
                 .ok_or_else(|| "gamepad not provisioned".to_string())?;
-            let session = inner
-                .publishers
-                .get(member)
-                .ok_or_else(|| "unknown watcher".to_string())?;
-            let fence = session.owner_fence;
+            let fence =
+                publisher_fence(&inner, member).ok_or_else(|| "unknown watcher".to_string())?;
             if !inner.owner.link_is_current(&fence) {
                 return Err("stale fence; re-watch required".to_string());
             }
@@ -574,10 +593,10 @@ impl AppState {
                 .provisioned_gamepad
                 .clone()
                 .ok_or_else(|| "gamepad not provisioned".to_string())?;
-            let Some(session) = inner.publishers.get(&member) else {
+            let Some(current) = publisher_fence(&inner, &member) else {
                 return Err("unknown watcher".to_string());
             };
-            if session.owner_fence != fence || !inner.owner.link_is_current(&fence) {
+            if current != fence || !inner.owner.link_is_current(&fence) {
                 return Err("stale fence; re-watch required".to_string());
             }
             owner
@@ -591,9 +610,7 @@ impl AppState {
                 let stale = self
                     .inner
                     .lock()
-                    .map(|inner| {
-                        inner.publishers.get(&member).map(|s| s.owner_fence) != Some(fence)
-                    })
+                    .map(|inner| publisher_fence(&inner, &member) != Some(fence))
                     .unwrap_or(false);
                 if stale {
                     return Err("stale fence; re-watch required".to_string());
@@ -625,10 +642,8 @@ impl AppState {
                 .provisioned_gamepad
                 .clone()
                 .ok_or_else(|| "gamepad not provisioned".to_string())?;
-            let mut captured: Vec<Captured> = inner
-                .publishers
-                .iter()
-                .map(|(member, session)| {
+            let mut captured: Vec<Captured> = publisher_fences(&inner)
+                .map(|(member, fence)| {
                     let nickname = inner
                         .signal
                         .as_ref()
@@ -644,8 +659,8 @@ impl AppState {
                     Captured {
                         member: member.clone(),
                         nickname,
-                        fence: session.owner_fence,
-                        live: inner.owner.link_is_current(&session.owner_fence),
+                        fence,
+                        live: inner.owner.link_is_current(&fence),
                     }
                 })
                 .collect();
@@ -727,12 +742,12 @@ impl AppState {
             let Some(owner) = inner.provisioned_gamepad.clone() else {
                 return fail(member, "gamepad not provisioned");
             };
-            let Some(session) = inner.publishers.get(&member) else {
+            let Some(current) = publisher_fence(&inner, &member) else {
                 return fail(member, "unknown watcher");
             };
             // Exact binding: the snapshot fence must still be this member's
             // current fence. A replacement link never inherits the grant.
-            if session.owner_fence != fence || !inner.owner.link_is_current(&fence) {
+            if current != fence || !inner.owner.link_is_current(&fence) {
                 return fail(member, "stale fence; re-watch required");
             }
             Claim { owner, fence }
@@ -746,7 +761,7 @@ impl AppState {
             // must still be this member's current live fence.
             let revalidated = match self.inner.lock() {
                 Ok(inner) => {
-                    let current = inner.publishers.get(&member).map(|s| s.owner_fence);
+                    let current = publisher_fence(&inner, &member);
                     Ok(current == Some(claim.fence) && inner.owner.link_is_current(&claim.fence))
                 }
                 Err(_) => Err(()),
@@ -783,21 +798,47 @@ impl AppState {
         self.gamepad_input_bound(host, state, None).await
     }
 
-    pub async fn gamepad_wait_grant(&self, host: &str) -> Result<String, String> {
-        let (viewer, fence) = {
-            let inner = self.inner.lock().map_err(|_| "state unavailable")?;
-            let session = inner.viewers.get(host).ok_or("no watch")?;
-            if session.adopted.is_none() || crate::watch_session_is_dying(session) {
-                return Err("watch not ready".into());
+    fn viewer_channels(
+        &self,
+        host: &str,
+    ) -> Result<(Arc<golive_core::gamepad::rtc::ViewerChannels>, Fence), String> {
+        let inner = self.inner.lock().map_err(|_| "state unavailable")?;
+        let session = inner.viewers.get(host).ok_or("no watch")?;
+        if session.adopted.is_none() || crate::watch_session_is_dying(session) {
+            return Err("watch not ready".into());
+        }
+        #[cfg(feature = "pyrowave-experimental")]
+        if let Some(pyro) = &session.pyro {
+            if !pyro.alive.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("watch session ended".into());
             }
-            (session.viewer.clone().ok_or("no viewer")?, session.fence)
-        };
-        let mut grants = viewer
-            .lock()
-            .await
-            .gamepad_channels()
-            .ok_or("no channel")?
-            .grants();
+            let viewer = pyro
+                .viewer
+                .as_ref()
+                .ok_or("no viewer")?
+                .try_lock()
+                .map_err(|_| "viewer busy")?;
+            return Ok((
+                viewer.gamepad_channels().ok_or("no channel")?,
+                session.fence,
+            ));
+        }
+        let viewer = session
+            .viewer
+            .as_ref()
+            .ok_or("no viewer")?
+            .try_lock()
+            .map_err(|_| "viewer busy")?;
+        Ok((
+            viewer.gamepad_channels().ok_or("no channel")?,
+            session.fence,
+        ))
+    }
+
+    pub async fn gamepad_wait_grant(&self, host: &str) -> Result<String, String> {
+        let (channels, fence) = self.viewer_channels(host)?;
+        let mut grants = channels.grants();
+        drop(channels);
         let lease = tokio::time::timeout(std::time::Duration::from_secs(45), async {
             loop {
                 if let Some(lease) = *grants.borrow_and_update() {
@@ -820,39 +861,7 @@ impl AppState {
         if !state.is_valid() {
             return Err("invalid controller state".to_string());
         }
-        // Detach the viewer object under a short lock; the send below holds
-        // no app locks.
-        let (viewer, fence) = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| "state lock poisoned".to_string())?;
-            let session = inner
-                .viewers
-                .get(host)
-                .ok_or("no watched host".to_string())?;
-            if crate::watch_session_is_dying(session) {
-                return Err("watch session ended".to_string());
-            }
-            // Exact attempt binding: only an adopted (answered) link may
-            // send, so a pre-offer or torn-down session stays silent.
-            if session.adopted.is_none() {
-                return Err("gamepad input not granted".to_string());
-            }
-            (
-                session
-                    .viewer
-                    .clone()
-                    .ok_or("no watched host".to_string())?,
-                session.fence,
-            )
-        };
-        let Some(viewer) = viewer.try_lock().ok() else {
-            return Err("viewer busy".to_string());
-        };
-        let channels = viewer
-            .gamepad_channels()
-            .ok_or("no gamepad channel".to_string())?;
+        let (channels, fence) = self.viewer_channels(host)?;
         let lease = channels
             .active_lease()
             .ok_or("gamepad input not granted".to_string())?;

@@ -63,7 +63,7 @@ export function ViewerGamepad({ hosts }: { hosts: { id: string; nickname: string
     } catch {
       if (attempt.current !== epoch) return;
       setTarget("");
-      setMessage("Confira o controle e a autorização. Se necessário, volte a assistir em H.264 após ativar Play Together.");
+      setMessage("Confira o controle e a autorização. Se necessário, volte a assistir após ativar Play Together.");
     }
   }
 

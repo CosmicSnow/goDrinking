@@ -1,6 +1,6 @@
 {
   "name": "golive",
-  "version": "0.7.23",
+  "version": "0.7.24",
   "private": true,
   "scripts": {
     "build:windows": "npm --prefix app/web run build && cd app && cargo tauri build -- --bin goDrinking",

@@ -1,7 +1,6 @@
 //! App-level capability reporting for the experimental PyroWave lane.
 //!
-//! This stage deliberately does not advertise a playable codec until the
-//! stream session is wired into the guarded signaling lifecycle.
+//! Only guarded direct rooms can negotiate the native codec.
 
 pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 360;
@@ -240,15 +239,15 @@ a=rtpmap:124 x-godrinking-pyrowave-v2/90000\r\na=fmtp:124 {fmtp}\r\n"
 /// → `set_remote_answer()` → `start_feed()` (explicit local authorization
 /// only; never auto-started) → `stop()`.
 /// viewer v1: `Viewer::start(guard, backend, events)` → `answer(offer)`;
-/// v2: `Viewer::start_profiled(guard, backend, profile, offer, events)`
-/// returns `(viewer, answer)` after exact profile validation. Its candidates
+/// v2: `Viewer::prepare_profiled(guard, backend, profile, offer, events)`
+/// validates the profile before optional gamepad attachment and `answer`. Candidates
 /// may already be queued on `events` when the answer returns →
 /// trickle → `next_presentable()` into the existing presenter →
 /// `to_media_event()` for the pump event loop → `stop()`. The publisher
 /// feed starts explicitly on answer (`start_feed` for synthetic,
 /// `start_captured_feed` for staged capture — never auto-started).
 ///
-/// `capabilities()` gates exposure to guarded direct rooms on macOS;
+/// `capabilities()` gates exposure to guarded direct rooms on macOS and Windows;
 /// the Tauri command additionally refuses the test/private fixture
 /// spelling, which stays reachable only through the native share call.
 #[cfg(feature = "pyrowave-experimental")]
@@ -663,6 +662,14 @@ pub mod bridge {
             })
         }
 
+        #[cfg(feature = "gamepad-transport")]
+        pub async fn attach_gamepad(
+            &self,
+            fence: golive_core::owner::Fence,
+        ) -> Result<golive_core::gamepad::rtc::HostChannels, StreamError> {
+            self.inner.lock().await.attach_gamepad(fence).await
+        }
+
         pub async fn offer(&self) -> Result<String, StreamError> {
             self.inner.lock().await.offer().await
         }
@@ -873,21 +880,30 @@ pub mod bridge {
         }
 
         /// Validates the offer's exact negotiated profile before the core
-        /// starts a decoder. Returns `(viewer, answer)`; ICE events/candidates
-        /// can already be queued on `events` when this future returns.
-        pub async fn start_profiled(
+        /// starts a decoder. Attach optional channels before answering.
+        pub async fn prepare_profiled(
             guard: Arc<GuardedUdp>,
             backend: Backend,
             profile: PyrowaveProfile,
             offer_sdp: &str,
             events: mpsc::UnboundedSender<StreamEvent>,
-        ) -> Result<(Self, String), StreamError> {
+        ) -> Result<Self, StreamError> {
             let route = IceRoutePolicy::guarded_udp4(guard)
                 .map_err(|e| StreamError::Transport(e.to_string()))?;
-            let (inner, answer) =
-                stream::Receiver::start_profiled(route, backend, profile, offer_sdp, events)
+            let inner =
+                stream::Receiver::prepare_profiled(route, backend, profile, offer_sdp, events)
                     .await?;
-            Ok((Self { inner, profile }, answer))
+            Ok(Self { inner, profile })
+        }
+
+        #[cfg(feature = "gamepad-transport")]
+        pub fn attach_gamepad(&mut self) -> Result<(), StreamError> {
+            self.inner.attach_gamepad()
+        }
+
+        #[cfg(feature = "gamepad-transport")]
+        pub fn gamepad_channels(&self) -> Option<Arc<golive_core::gamepad::rtc::ViewerChannels>> {
+            self.inner.gamepad_channels()
         }
 
         /// Answers a proto offer; illegal codecs are refused here (typed,
@@ -1334,7 +1350,7 @@ pub mod bridge {
             let (_, view_guard) = adopted_guards();
             let profile = PyrowaveProfile::new(960, 540, 15).unwrap();
             let (events, _rx) = mpsc::unbounded_channel();
-            let err = Viewer::start_profiled(
+            let err = Viewer::prepare_profiled(
                 view_guard.clone(),
                 fake_backend(),
                 profile,

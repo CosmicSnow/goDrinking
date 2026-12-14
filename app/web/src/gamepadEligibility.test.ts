@@ -6,10 +6,12 @@ describe("Play Together UI eligibility", () => {
   it("allows an invited guest who is actively broadcasting H.264 in a direct room", () => {
     expect(canManagePlayTogetherAccess(base)).toBe(true);
   });
-  it("does not allow an idle creator, central room, PyroWave share, or browser mock", () => {
+  it("allows a direct PyroWave broadcaster", () => {
+    expect(canManagePlayTogetherAccess({ ...base, codec: "pyrowave" })).toBe(true);
+  });
+  it("does not allow an idle creator, central room or browser mock", () => {
     expect(canManagePlayTogetherAccess({ ...base, sharing: false })).toBe(false);
     expect(canManagePlayTogetherAccess({ ...base, direct: false })).toBe(false);
-    expect(canManagePlayTogetherAccess({ ...base, codec: "pyrowave" })).toBe(false);
     expect(canManagePlayTogetherAccess({ ...base, mock: true })).toBe(false);
   });
 });

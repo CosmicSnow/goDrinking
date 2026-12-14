@@ -265,7 +265,7 @@ export default function App() {
   const playTogetherEligible = canManagePlayTogetherAccess({
     mock: isMock,
     direct: p2pRole !== null,
-    sharing: snapshot?.share.state === "live" || snapshot?.share.state === "starting",
+    sharing: snapshot?.share.state === "live",
     codec: lastShareCodec,
   });
   useEffect(() => {
@@ -273,7 +273,7 @@ export default function App() {
     setGamepadRows([]);
     setGamepadCaps({ supported: false, reason: "Carregando disponibilidade." });
     if (!playTogetherEligible || screen !== "room") {
-      setGamepadCaps({ supported: false, reason: isMock ? "Disponível apenas no app desktop." : "Inicie um compartilhamento H.264 em sala direta." });
+      setGamepadCaps({ supported: false, reason: isMock ? "Disponível apenas no app desktop." : "Inicie um compartilhamento em sala direta." });
       return;
     }
     gamepadCapability().then((cap) => {
@@ -1198,6 +1198,7 @@ export default function App() {
       selfId={selfId}
       selfNickname={nickname.trim()}
       watching={watching}
+      activeCodec={lastShareCodec}
       quality={{
         shareLive,
         busy,
@@ -1232,6 +1233,12 @@ export default function App() {
       directRoom={p2pRole !== null}
       gamepad={playTogetherEligible ? {
         capability: gamepadCaps,
+        onCheckDriver: async () => {
+          const epoch = gamepadEpoch.current;
+          const cap = await gamepadCapability();
+          if (epoch === gamepadEpoch.current) setGamepadCaps(cap);
+          return cap.supported;
+        },
         pending: false,
         watchers: gamepadRows.map((row) => ({
           snapshotId: row.snapshot_id,

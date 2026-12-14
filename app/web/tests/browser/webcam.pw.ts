@@ -31,6 +31,20 @@ test('uso 2 (regressão): só stream — Telas oferece display', async ({ page }
   await expect(page.getByText('Tela principal · 1920×1080').first()).toBeVisible({ timeout: 8000 });
 });
 
+test('perfil Jogos aplica resolução, bitrate e FPS juntos e permite ajustar antes de iniciar', async ({ page }) => {
+  await lobbyToRoom(page);
+  await openShareModal(page);
+  const modal = page.locator('[data-hook="share-enumeration"]');
+  await modal.getByRole('button', { name: /^Jogos 720p/ }).click();
+  await expect(modal.getByTestId('desired-profile')).toContainText('1280×720 @ 5000 kbps · 60 fps');
+  await modal.getByText('Ajustes avançados').click();
+  await modal.locator('#share-custom-fps').fill('');
+  await expect(modal.locator('.modal-foot button.primary')).toBeDisabled();
+  await modal.getByRole('button', { name: /Equilibrado/ }).click();
+  await expect(modal.getByTestId('desired-profile')).toContainText('1280×720 @ 2000 kbps · 30 fps');
+  await expect(modal.locator('.modal-foot button.primary')).toBeEnabled();
+});
+
 test('uso 3 (só webcam): aba Webcams lista e seleciona camera:<id>', async ({ page }) => {
   await lobbyToRoom(page);
   await openShareModal(page);

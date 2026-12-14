@@ -1,5 +1,7 @@
 # Testar o goDrinking 0.7.23 no Windows e no Mac
 
+Para a versão com controle remoto via PyroWave, consulte o [roteiro 0.7.24](teste-desktop-0.7.24.md).
+
 Para jogar com o controle do espectador, use **H.264 em sala direta**. O Mac que compartilha a tela recebe o controle. O criador da sala pode ser outra pessoa. Para o teste de PyroWave, use duas builds com o codec habilitado.
 
 ## Controle do Windows ou Mac no Mac

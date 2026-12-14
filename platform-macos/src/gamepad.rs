@@ -111,6 +111,14 @@ impl Drop for Slot {
     fn drop(&mut self) {
         // Closing stdin ends the feed; don't let a hung child outlive a lease.
         let _ = self.input.shutdown(std::net::Shutdown::Write);
+        // Allow the CLI to unpublish cleanly on EOF within the 100 ms worker budget.
+        let deadline = std::time::Instant::now() + Duration::from_millis(30);
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

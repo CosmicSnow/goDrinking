@@ -1,5 +1,11 @@
 # changelog
 
+## v0.7.24
+
+- Play Together também em transmissões PyroWave de salas diretas, com autorização por espectador.
+- Guia de instalação e verificação do OpenJoystickDriver no Mac.
+- Perfis de transmissão por uso, com resolução, fluidez e consumo de rede por codec.
+
 ## v0.7.23
 
 - H.264: reutiliza a imagem redimensionada em telas estáticas e descarta a imagem CPU anterior na troca para GPU.

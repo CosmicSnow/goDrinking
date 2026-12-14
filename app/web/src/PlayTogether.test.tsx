@@ -19,6 +19,15 @@ const props = (overrides: Partial<PlayTogetherProps> = {}): PlayTogetherProps =>
 });
 
 describe("PlayTogether share control", () => {
+  it("offers installation only for a missing Mac driver, without granting access", () => {
+    const render = (needs_ojd: boolean) => renderToStaticMarkup(createElement(PlayTogether, props({
+      capability: { supported: false, needs_ojd }, onCheckDriver: async () => false,
+    })));
+    expect(render(true)).toContain("Baixar OpenJoystickDriver");
+    expect(render(true)).toContain("Verificar instalação");
+    expect(render(true)).not.toContain("Autorizar todos");
+    expect(render(false)).not.toContain("Baixar OpenJoystickDriver");
+  });
   it("fails closed when unavailable and renders no permission UI or action", () => {
     const html = renderToStaticMarkup(createElement(PlayTogether, props({
       capability: { supported: false, reason: "Indisponível neste modo." },

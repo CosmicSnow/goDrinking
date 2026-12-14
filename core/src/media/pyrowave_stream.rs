@@ -425,6 +425,8 @@ impl EndpointCore {
 /// permanently refused sends are dropped with a sanitized count so a stale
 /// frame never blocks the next one.
 pub struct Sender {
+    gamepad_attempted: bool,
+    offered: AtomicBool,
     core: EndpointCore,
     inbox: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -440,6 +442,24 @@ pub struct Sender {
 const MAX_RTP_ATTEMPTS: u32 = 300;
 
 impl Sender {
+    pub async fn attach_gamepad(
+        &mut self,
+        fence: super::Fence,
+    ) -> Result<super::HostChannels, StreamError> {
+        super::ensure_gamepad_attachable(
+            &self.core.route,
+            self.core.stopped.load(Ordering::Acquire),
+            self.offered.load(Ordering::Acquire),
+            self.gamepad_attempted,
+            Some(fence),
+        )
+        .map_err(transport)?;
+        self.gamepad_attempted = true;
+        super::HostChannels::attach(&self.core.pc, fence)
+            .await
+            .map_err(super::map_gamepad_channel_error)
+            .map_err(transport)
+    }
     /// Starts the sender on an adopted guarded route. `timestamp_step` is the
     /// RTP-clock advance per frame (1..2^31, e.g. 3000 for 30 fps at 90 kHz).
     /// Fails typed before any PC exists on bad config; the encoder factory
@@ -653,6 +673,8 @@ impl Sender {
                 counters,
                 event_tx,
             },
+            gamepad_attempted: false,
+            offered: AtomicBool::new(false),
             inbox: Some(inbox_tx),
             worker: Some(worker),
             worker_error,
@@ -665,6 +687,7 @@ impl Sender {
     /// Creates the SDP offer. Carries the native private-MIME proof by
     /// construction (proto-only engine); absence is an internal refusal.
     pub async fn offer(&self) -> Result<String, StreamError> {
+        self.offered.store(true, Ordering::Release);
         let offer = self
             .pc()
             .create_offer(None)
@@ -773,6 +796,8 @@ impl Sender {
 /// packets cross to the decode worker on a cap-1 queue (overflow counted,
 /// never unbounded), and verified fixed-dim planes land on a cap-2 outbox.
 pub struct Receiver {
+    gamepad: Option<Arc<super::ViewerChannels>>,
+    answering: AtomicBool,
     core: EndpointCore,
     frames: Option<tokio::sync::mpsc::Receiver<DecodedFrame>>,
     read_task: Option<tokio::task::JoinHandle<()>>,
@@ -786,6 +811,22 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    pub fn attach_gamepad(&mut self) -> Result<(), StreamError> {
+        super::ensure_gamepad_attachable(
+            &self.core.route,
+            self.core.stopped.load(Ordering::Acquire),
+            self.answering.load(Ordering::Acquire),
+            self.gamepad.is_some(),
+            None,
+        )
+        .map_err(transport)?;
+        self.gamepad = Some(Arc::new(super::ViewerChannels::attach(&self.core.pc)));
+        Ok(())
+    }
+
+    pub fn gamepad_channels(&self) -> Option<Arc<super::ViewerChannels>> {
+        self.gamepad.clone()
+    }
     /// Starts the receiver on an adopted guarded route. Fails typed before
     /// any PC exists on bad config; the decoder factory runs inside the
     /// decode worker thread.
@@ -815,9 +856,22 @@ impl Receiver {
         offer_sdp: &str,
         event_tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<(Self, String), StreamError> {
+        let receiver = Self::prepare_profiled(route, backend, profile, offer_sdp, event_tx).await?;
+        let answer = receiver.answer_profiled_validated(offer_sdp).await?;
+        Ok((receiver, answer))
+    }
+
+    /// Validate before decoder creation, allowing optional channels before answer.
+    pub async fn prepare_profiled(
+        route: IceRoutePolicy,
+        backend: Backend,
+        profile: PyrowaveProfile,
+        offer_sdp: &str,
+        event_tx: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<Self, StreamError> {
         check_candidate_description(&route, offer_sdp)?;
         require_profile(offer_sdp, profile)?;
-        let receiver = Self::start_codec(
+        Self::start_codec(
             route,
             backend,
             profile.codec_config(),
@@ -825,9 +879,7 @@ impl Receiver {
             super::VideoCodec::PyrowaveV2(profile),
             Some(profile),
         )
-        .await?;
-        let answer = receiver.answer_profiled_validated(offer_sdp).await?;
-        Ok((receiver, answer))
+        .await
     }
 
     async fn start_codec(
@@ -981,6 +1033,8 @@ impl Receiver {
                 counters,
                 event_tx,
             },
+            gamepad: None,
+            answering: AtomicBool::new(false),
             frames: Some(frame_rx),
             read_task: Some(read_task),
             packet_tx: Some(packet_tx),
@@ -995,6 +1049,7 @@ impl Receiver {
     /// proof (H264/unsupported offers refused here — no media, no downgrade),
     /// then answers with our own proto proof.
     pub async fn answer(&self, offer_sdp: &str) -> Result<String, StreamError> {
+        self.answering.store(true, Ordering::Release);
         if let Some(profile) = self.profile {
             check_candidate_description(&self.core.route, offer_sdp)?;
             require_profile(offer_sdp, profile)?;
@@ -1022,6 +1077,7 @@ impl Receiver {
     }
 
     async fn answer_profiled_validated(&self, offer_sdp: &str) -> Result<String, StreamError> {
+        self.answering.store(true, Ordering::Release);
         let profile = self.profile.ok_or(StreamError::Negotiation(
             "profiled answer requires a profile-enabled receiver",
         ))?;
